@@ -1086,3 +1086,27 @@ func (e DebugEvent) Encode(enc *jsontext.Encoder, _ time.Time) error {
 	h.WriteToken(jsontext.EndObject)
 	return h.err
 }
+
+// GCCDelayDetectorUpdated logs the state of the GCC overuse detector after a packet group was processed.
+type GCCDelayDetectorUpdated struct {
+	ModifiedTrend float64 // ms
+	Threshold     float64 // ms
+	Usage         string
+}
+
+var _ qlogwriter.Event = GCCDelayDetectorUpdated{}
+
+func (e GCCDelayDetectorUpdated) Name() string { return "gcc:delay_detector_updated" }
+
+func (e GCCDelayDetectorUpdated) Encode(enc *jsontext.Encoder, _ time.Time) error {
+	h := encoderHelper{enc: enc}
+	h.WriteToken(jsontext.BeginObject)
+	h.WriteToken(jsontext.String("modified_trend"))
+	h.WriteToken(jsontext.Float(e.ModifiedTrend))
+	h.WriteToken(jsontext.String("threshold"))
+	h.WriteToken(jsontext.Float(e.Threshold))
+	h.WriteToken(jsontext.String("usage"))
+	h.WriteToken(jsontext.String(e.Usage))
+	h.WriteToken(jsontext.EndObject)
+	return h.err
+}

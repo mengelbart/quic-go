@@ -73,6 +73,7 @@ type trendlineEstimator struct {
 	timeOverusing  time.Duration
 	overuseCounter int
 	usage          bandwidthUsage
+	modifiedTrend  float64
 }
 
 func newTrendlineEstimator() *trendlineEstimator {
@@ -108,7 +109,7 @@ func (t *trendlineEstimator) OnSample(sendTime, now monotime.Time, rtt time.Dura
 	if t.prev.valid {
 		sendDelta := t.current.lastSend.Sub(t.prev.lastSend)
 		arrivalDelta := t.current.arrival.Sub(t.prev.arrival)
-		t.update(arrivalDelta-sendDelta, t.current.arrival, now)
+		t.update(arrivalDelta-sendDelta, sendDelta, t.current.arrival, now)
 		updated = true
 	}
 	t.prev = t.current
@@ -116,7 +117,7 @@ func (t *trendlineEstimator) OnSample(sendTime, now monotime.Time, rtt time.Dura
 	return updated
 }
 
-func (t *trendlineEstimator) update(delayDelta time.Duration, arrival, now monotime.Time) {
+func (t *trendlineEstimator) update(delayDelta, sendDelta time.Duration, arrival, now monotime.Time) {
 	if t.firstArrival.IsZero() {
 		t.firstArrival = arrival
 	}
@@ -139,22 +140,24 @@ func (t *trendlineEstimator) update(delayDelta time.Duration, arrival, now monot
 			trend = slope
 		}
 	}
-	t.detect(trend, delayDelta, now)
+	t.detect(trend, sendDelta, now)
 }
 
-func (t *trendlineEstimator) detect(trend float64, delayDelta time.Duration, now monotime.Time) {
+// detect runs the overuse detector. sendDelta is the send time between the last two groups.
+func (t *trendlineEstimator) detect(trend float64, sendDelta time.Duration, now monotime.Time) {
 	if t.numDeltas < 2 {
 		t.usage = usageNormal
 		return
 	}
 	modified := min(float64(t.numDeltas), gccMaxDeltas) * trend * gccTrendlineThresholdGain
+	t.modifiedTrend = modified
 	switch {
 	case modified > t.threshold:
 		if t.timeOverusing < 0 {
 			// assume the overuse started halfway between the last two groups
-			t.timeOverusing = delayDelta / 2
+			t.timeOverusing = sendDelta / 2
 		} else {
-			t.timeOverusing += delayDelta
+			t.timeOverusing += sendDelta
 		}
 		t.overuseCounter++
 		if t.timeOverusing > gccOverusingTimeThreshold && t.overuseCounter > 1 && trend >= t.prevTrend {

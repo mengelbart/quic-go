@@ -28,7 +28,7 @@ const (
 	gccCwndRTTs                       = 2
 	gccPacerBurstPackets              = 2
 	gccCapacityTimeout                = 2 * time.Second // forget the capacity estimate without overuse
-	gccMaxMultiplicativeInc           = 0.5             // per second
+	gccMaxMultiplicativeInc           = 0.3             // per second
 )
 
 type rateControlState uint8
@@ -74,6 +74,8 @@ type gccSender struct {
 	lossWindowEnd  monotime.Time
 
 	largestSent protocol.PacketNumber
+	// Losses of packets sent before the last decrease don't trigger another one.
+	largestSentAtDecrease protocol.PacketNumber
 
 	qlogger   qlogwriter.Recorder
 	lastState qlog.CongestionState
@@ -86,15 +88,16 @@ func NewGCCSender(rttStats *utils.RTTStats, initialMaxDatagramSize protocol.Byte
 	p := newPacer(initialMaxDatagramSize)
 	p.maxBurstPackets = gccPacerBurstPackets
 	c := &gccSender{
-		rttStats:        rttStats,
-		pacer:           p,
-		trendline:       newTrendlineEstimator(),
-		maxDatagramSize: initialMaxDatagramSize,
-		state:           rcIncrease,
-		delayRate:       gccInitialRate,
-		capacityAvg:     -1,
-		largestSent:     protocol.InvalidPacketNumber,
-		qlogger:         qlogger,
+		rttStats:              rttStats,
+		pacer:                 p,
+		trendline:             newTrendlineEstimator(),
+		maxDatagramSize:       initialMaxDatagramSize,
+		state:                 rcIncrease,
+		delayRate:             gccInitialRate,
+		capacityAvg:           -1,
+		largestSent:           protocol.InvalidPacketNumber,
+		largestSentAtDecrease: protocol.InvalidPacketNumber,
+		qlogger:               qlogger,
 	}
 	if qlogger != nil {
 		c.lastState = qlogStateIncrease
@@ -162,6 +165,13 @@ func (c *gccSender) OnRTTSample(sendTime, ackTime monotime.Time, rtt time.Durati
 	c.maybeUpdateLossRate(ackTime)
 	if c.trendline.OnSample(sendTime, ackTime, rtt) {
 		c.updateDelayRate(ackTime)
+		if c.qlogger != nil {
+			c.qlogger.RecordEvent(qlog.GCCDelayDetectorUpdated{
+				ModifiedTrend: c.trendline.modifiedTrend,
+				Threshold:     c.trendline.threshold,
+				Usage:         c.trendline.Usage().String(),
+			})
+		}
 	}
 }
 
@@ -238,7 +248,7 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 			c.updateCapacity(float64(acked) / 1000)
 		}
 		c.delayRate = min(c.delayRate, bandwidth(gccBeta*float64(base)))
-		c.lastDecrease = now
+		c.onDecrease(now)
 		c.state = rcHold
 		c.maybeQlogState(qlogStateDecrease, usage.String())
 	case rcHold:
@@ -286,7 +296,7 @@ func (c *gccSender) maybeUpdateLossRate(now monotime.Time) {
 	}
 	if loss := float64(c.lossCount) / float64(c.lossCount+c.ackCount); loss > gccLossHigh {
 		c.delayRate = max(gccMinRate, bandwidth(float64(c.targetRate())*(1-0.5*loss)))
-		c.lastDecrease = now
+		c.onDecrease(now)
 		c.state = rcHold
 		c.maybeQlogState(qlogStateDecrease, "loss")
 	}
@@ -294,9 +304,20 @@ func (c *gccSender) maybeUpdateLossRate(now monotime.Time) {
 	c.lossWindowEnd = now.Add(max(c.rttStats.SmoothedRTT(), 100*time.Millisecond))
 }
 
-func (c *gccSender) OnCongestionEvent(protocol.PacketNumber) { c.lossCount++ }
+func (c *gccSender) onDecrease(now monotime.Time) {
+	c.lastDecrease = now
+	c.largestSentAtDecrease = c.largestSent
+	c.lossCount, c.ackCount = 0, 0
+	c.lossWindowEnd = now.Add(max(c.rttStats.SmoothedRTT(), 100*time.Millisecond))
+}
 
-func (c *gccSender) OnECNCongestionEvent(protocol.PacketNumber) { c.lossCount++ }
+func (c *gccSender) OnCongestionEvent(pn protocol.PacketNumber) {
+	if c.largestSentAtDecrease == protocol.InvalidPacketNumber || pn > c.largestSentAtDecrease {
+		c.lossCount++
+	}
+}
+
+func (c *gccSender) OnECNCongestionEvent(pn protocol.PacketNumber) { c.OnCongestionEvent(pn) }
 
 func (c *gccSender) OnSpuriousLoss(protocol.PacketNumber) {
 	if c.lossCount > 0 {

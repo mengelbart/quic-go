@@ -108,3 +108,39 @@ func TestGCCRecoversAfterCapacityIncrease(t *testing.T) {
 	require.Less(t, c.capacityAvg, 0.0)
 	require.Greater(t, c.PacingRate(), 2*low)
 }
+
+func TestGCCIgnoresLossesBeforeDecrease(t *testing.T) {
+	rttStats := utils.NewRTTStats()
+	c := NewGCCSender(rttStats, 1200, nil)
+	start := monotime.Now()
+	var pn protocol.PacketNumber
+	interval := 9600 * time.Microsecond
+	stable := func(time.Duration) time.Duration { return 40 * time.Millisecond }
+	gccDrive(c, rttStats, start, &pn, time.Second, interval, stable, 0)
+	for i := range 30 {
+		c.OnCongestionEvent(pn - 1 - protocol.PacketNumber(i))
+	}
+	gccDrive(c, rttStats, start, &pn, 200*time.Millisecond, interval, stable, time.Second)
+	afterFirst := c.PacingRate()
+	// more losses of packets sent before the decrease
+	for i := range 30 {
+		c.OnCongestionEvent(protocol.PacketNumber(80 + i))
+	}
+	gccDrive(c, rttStats, start, &pn, 300*time.Millisecond, interval, stable, 1200*time.Millisecond)
+	require.GreaterOrEqual(t, c.PacingRate(), afterFirst)
+}
+
+func TestGCCDetectsModerateOveruseQuickly(t *testing.T) {
+	rttStats := utils.NewRTTStats()
+	c := NewGCCSender(rttStats, 1200, nil)
+	start := monotime.Now()
+	var pn protocol.PacketNumber
+	interval := 7680 * time.Microsecond // 1.25 Mbit/s
+	gccDrive(c, rttStats, start, &pn, 2*time.Second, interval, func(time.Duration) time.Duration { return 40 * time.Millisecond }, 0)
+	require.True(t, c.lastDecrease.IsZero())
+	// 5% overload: queue grows by 50 ms per second
+	gccDrive(c, rttStats, start, &pn, 250*time.Millisecond, interval, func(t time.Duration) time.Duration {
+		return 40*time.Millisecond + (t-2*time.Second)/20
+	}, 2*time.Second)
+	require.False(t, c.lastDecrease.IsZero())
+}
