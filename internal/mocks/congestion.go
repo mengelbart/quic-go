@@ -11,6 +11,7 @@ package mocks
 
 import (
 	reflect "reflect"
+	time "time"
 
 	monotime "github.com/quic-go/quic-go/internal/monotime"
 	protocol "github.com/quic-go/quic-go/internal/protocol"
@@ -335,6 +336,42 @@ func (c *MockSendAlgorithmOnPacketSentCall) DoAndReturn(f func(monotime.Time, pr
 	return c
 }
 
+// OnRTTSample mocks base method.
+func (m *MockSendAlgorithm) OnRTTSample(sendTime, ackTime monotime.Time, rtt time.Duration) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "OnRTTSample", sendTime, ackTime, rtt)
+}
+
+// OnRTTSample indicates an expected call of OnRTTSample.
+func (mr *MockSendAlgorithmMockRecorder) OnRTTSample(sendTime, ackTime, rtt any) *MockSendAlgorithmOnRTTSampleCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "OnRTTSample", reflect.TypeOf((*MockSendAlgorithm)(nil).OnRTTSample), sendTime, ackTime, rtt)
+	return &MockSendAlgorithmOnRTTSampleCall{Call: call}
+}
+
+// MockSendAlgorithmOnRTTSampleCall wrap *gomock.Call
+type MockSendAlgorithmOnRTTSampleCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockSendAlgorithmOnRTTSampleCall) Return() *MockSendAlgorithmOnRTTSampleCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockSendAlgorithmOnRTTSampleCall) Do(f func(monotime.Time, monotime.Time, time.Duration)) *MockSendAlgorithmOnRTTSampleCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockSendAlgorithmOnRTTSampleCall) DoAndReturn(f func(monotime.Time, monotime.Time, time.Duration)) *MockSendAlgorithmOnRTTSampleCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // OnSpuriousLoss mocks base method.
 func (m *MockSendAlgorithm) OnSpuriousLoss(number protocol.PacketNumber) {
 	m.ctrl.T.Helper()
@@ -367,6 +404,44 @@ func (c *MockSendAlgorithmOnSpuriousLossCall) Do(f func(protocol.PacketNumber)) 
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockSendAlgorithmOnSpuriousLossCall) DoAndReturn(f func(protocol.PacketNumber)) *MockSendAlgorithmOnSpuriousLossCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// PacingRate mocks base method.
+func (m *MockSendAlgorithm) PacingRate() uint64 {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PacingRate")
+	ret0, _ := ret[0].(uint64)
+	return ret0
+}
+
+// PacingRate indicates an expected call of PacingRate.
+func (mr *MockSendAlgorithmMockRecorder) PacingRate() *MockSendAlgorithmPacingRateCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PacingRate", reflect.TypeOf((*MockSendAlgorithm)(nil).PacingRate))
+	return &MockSendAlgorithmPacingRateCall{Call: call}
+}
+
+// MockSendAlgorithmPacingRateCall wrap *gomock.Call
+type MockSendAlgorithmPacingRateCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockSendAlgorithmPacingRateCall) Return(arg0 uint64) *MockSendAlgorithmPacingRateCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockSendAlgorithmPacingRateCall) Do(f func() uint64) *MockSendAlgorithmPacingRateCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockSendAlgorithmPacingRateCall) DoAndReturn(f func() uint64) *MockSendAlgorithmPacingRateCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

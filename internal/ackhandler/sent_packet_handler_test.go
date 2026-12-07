@@ -117,6 +117,7 @@ func testSentPacketHandlerSendAndAcknowledge(t *testing.T, encLevel protocol.Enc
 		false,
 		nil,
 		protocol.PerspectiveClient,
+		"",
 		nil,
 		utils.DefaultLogger,
 	)
@@ -178,6 +179,7 @@ func TestSentPacketHandlerAcknowledgeSkippedPacket(t *testing.T) {
 		false,
 		nil,
 		protocol.PerspectiveClient,
+		"",
 		nil,
 		utils.DefaultLogger,
 	)
@@ -221,6 +223,7 @@ func TestSentPacketHandlerRTTAckEliciting(t *testing.T) {
 		false,
 		nil,
 		protocol.PerspectiveClient,
+		"",
 		&eventRecorder,
 		utils.DefaultLogger,
 	)
@@ -325,6 +328,7 @@ func TestSentPacketHandlerRTTAcrossPacketNumberSpaces(t *testing.T) {
 		false,
 		nil,
 		protocol.PerspectiveClient,
+		"",
 		nil,
 		utils.DefaultLogger,
 	)
@@ -364,7 +368,7 @@ func TestSentPacketHandlerCongestionAcrossPacketNumberSpaces(t *testing.T) {
 	var eventRecorder events.Recorder
 	sph := NewSentPacketHandler(
 		0, 1200, utils.NewRTTStats(), &utils.ConnectionStats{}, true, false,
-		nil, protocol.PerspectiveServer, &eventRecorder, utils.DefaultLogger,
+		nil, protocol.PerspectiveServer, "", &eventRecorder, utils.DefaultLogger,
 	)
 	var packets packetTracker
 	now := monotime.Now()
@@ -431,6 +435,7 @@ func testSentPacketHandlerRTTAckDelays(t *testing.T, encLevel protocol.Encryptio
 		false,
 		nil,
 		protocol.PerspectiveClient,
+		"",
 		nil,
 		utils.DefaultLogger,
 	)
@@ -522,6 +527,7 @@ func testSentPacketHandlerAmplificationLimitServer(t *testing.T, addressValidate
 		false,
 		nil,
 		protocol.PerspectiveServer,
+		"",
 		nil,
 		utils.DefaultLogger,
 	)
@@ -594,6 +600,7 @@ func testSentPacketHandlerAmplificationLimitClient(t *testing.T, dropHandshake b
 		false,
 		nil,
 		protocol.PerspectiveClient,
+		"",
 		&eventRecorder,
 		utils.DefaultLogger,
 	)
@@ -652,6 +659,7 @@ func TestSentPacketHandlerDelayBasedLossDetection(t *testing.T) {
 		false,
 		nil,
 		protocol.PerspectiveServer,
+		"",
 		&eventRecorder,
 		utils.DefaultLogger,
 	)
@@ -726,6 +734,7 @@ func TestSentPacketHandlerPacketBasedLossDetection(t *testing.T) {
 				false,
 				nil,
 				protocol.PerspectiveServer,
+				"",
 				nil,
 				utils.DefaultLogger,
 			)
@@ -815,6 +824,7 @@ func TestSentPacketHandlerAdaptiveTimeThreshold(t *testing.T) {
 		false,
 		nil,
 		protocol.PerspectiveServer,
+		"",
 		&eventRecorder,
 		utils.DefaultLogger,
 	)
@@ -970,6 +980,7 @@ func testSentPacketHandlerPTO(t *testing.T, encLevel protocol.EncryptionLevel, p
 		false,
 		nil,
 		protocol.PerspectiveServer,
+		"",
 		&eventRecorder,
 		utils.DefaultLogger,
 	)
@@ -1198,6 +1209,7 @@ func TestSentPacketHandlerPacketNumberSpacesPTO(t *testing.T) {
 		false,
 		nil,
 		protocol.PerspectiveServer,
+		"",
 		nil,
 		utils.DefaultLogger,
 	)
@@ -1300,6 +1312,7 @@ func TestSentPacketHandler0RTT(t *testing.T) {
 		false,
 		nil,
 		protocol.PerspectiveClient,
+		"",
 		&eventRecorder,
 		utils.DefaultLogger,
 	)
@@ -1353,6 +1366,8 @@ func TestSentPacketHandlerCongestion(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	cong := mocks.NewMockSendAlgorithm(mockCtrl)
 	cong.EXPECT().GetCongestionWindow().AnyTimes()
+	cong.EXPECT().PacingRate().AnyTimes()
+	cong.EXPECT().OnRTTSample(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	rttStats := utils.NewRTTStats()
 	sph := NewSentPacketHandler(
 		0,
@@ -1363,6 +1378,7 @@ func TestSentPacketHandlerCongestion(t *testing.T) {
 		false,
 		nil,
 		protocol.PerspectiveServer,
+		"",
 		nil,
 		utils.DefaultLogger,
 	)
@@ -1466,6 +1482,7 @@ func testSentPacketHandlerRetry(t *testing.T, rtt, expectedRTT time.Duration) {
 		false,
 		nil,
 		protocol.PerspectiveClient,
+		"",
 		&eventRecorder,
 		utils.DefaultLogger,
 	)
@@ -1528,6 +1545,7 @@ func TestSentPacketHandlerRetryAfterPTO(t *testing.T) {
 		false,
 		nil,
 		protocol.PerspectiveClient,
+		"",
 		&eventRecorder,
 		utils.DefaultLogger,
 	)
@@ -1563,6 +1581,8 @@ func TestSentPacketHandlerECN(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	cong := mocks.NewMockSendAlgorithm(mockCtrl)
 	cong.EXPECT().GetCongestionWindow().AnyTimes()
+	cong.EXPECT().PacingRate().AnyTimes()
+	cong.EXPECT().OnRTTSample(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	cong.EXPECT().OnPacketSent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	cong.EXPECT().OnPacketAcked(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	cong.EXPECT().MaybeExitSlowStart().AnyTimes()
@@ -1577,6 +1597,7 @@ func TestSentPacketHandlerECN(t *testing.T) {
 		true,
 		nil,
 		protocol.PerspectiveClient,
+		"",
 		nil,
 		utils.DefaultLogger,
 	)
@@ -1706,7 +1727,7 @@ func TestSentPacketHandlerPathProbeBeforeLossTime(t *testing.T) {
 	for range 20 { // reduce the mean deviation
 		rttStats.UpdateRTT(rtt, 0)
 	}
-	sph := NewSentPacketHandler(0, 1200, rttStats, &utils.ConnectionStats{}, true, false, nil, protocol.PerspectiveClient, nil, utils.DefaultLogger)
+	sph := NewSentPacketHandler(0, 1200, rttStats, &utils.ConnectionStats{}, true, false, nil, protocol.PerspectiveClient, "", nil, utils.DefaultLogger)
 	sph.DropPackets(protocol.EncryptionInitial, monotime.Now())
 	sph.DropPackets(protocol.EncryptionHandshake, monotime.Now())
 
@@ -1742,6 +1763,7 @@ func TestSentPacketHandlerPathProbe(t *testing.T) {
 		false,
 		nil,
 		protocol.PerspectiveClient,
+		"",
 		nil,
 		utils.DefaultLogger,
 	)
@@ -1827,6 +1849,7 @@ func TestSentPacketHandlerPathProbeAckAndLoss(t *testing.T) {
 		false,
 		nil,
 		protocol.PerspectiveClient,
+		"",
 		&eventRecorder,
 		utils.DefaultLogger,
 	)
@@ -1914,6 +1937,7 @@ func testSentPacketHandlerRandomized(t *testing.T, seed uint64) {
 		false,
 		nil,
 		protocol.PerspectiveClient,
+		"",
 		nil,
 		utils.DefaultLogger,
 	)
@@ -1985,6 +2009,7 @@ func TestSentPacketHandlerSpuriousLoss(t *testing.T) {
 		false,
 		nil,
 		protocol.PerspectiveClient,
+		"",
 		&eventRecorder,
 		utils.DefaultLogger,
 	)
@@ -2189,6 +2214,7 @@ func benchmarkSendAndAcknowledge(b *testing.B, ackEvery, inFlight int) {
 		false,
 		nil,
 		protocol.PerspectiveClient,
+		"",
 		nil,
 		utils.DefaultLogger,
 	)

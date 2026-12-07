@@ -1,0 +1,314 @@
+package congestion
+
+import (
+	"math"
+	"time"
+
+	"github.com/quic-go/quic-go/internal/monotime"
+	"github.com/quic-go/quic-go/internal/protocol"
+	"github.com/quic-go/quic-go/internal/utils"
+	"github.com/quic-go/quic-go/qlog"
+	"github.com/quic-go/quic-go/qlogwriter"
+)
+
+const (
+	gccInitialRate       bandwidth = 1_000_000 * bitsPerSecond
+	gccMinRate           bandwidth = 50_000 * bitsPerSecond
+	gccMaxRate           bandwidth = 1_000_000_000 * bitsPerSecond
+	gccBeta                        = 0.85
+	gccMultiplicativeInc           = 1.08 // per second
+	gccMaxIncreaseFactor           = 1.5  // of the acked rate
+	gccPacingFactor                = 2.5
+	gccAckedRateWindow             = 500 * time.Millisecond
+	gccMinAckedRateSpan            = 150 * time.Millisecond
+	gccCapacityAlpha               = 0.05
+	gccLossWindowPackets           = 20
+	gccLossHigh                    = 0.10
+	gccLossLow                     = 0.02
+	gccLossIncrease                = 1.05
+	gccMinCwndPackets              = 4
+	gccCwndRTTs                    = 2
+)
+
+type rateControlState uint8
+
+const (
+	rcHold rateControlState = iota
+	rcIncrease
+	rcDecrease
+)
+
+const (
+	qlogStateIncrease qlog.CongestionState = "increase"
+	qlogStateHold     qlog.CongestionState = "hold"
+	qlogStateDecrease qlog.CongestionState = "decrease"
+)
+
+type ackedBytesSample struct {
+	t     monotime.Time
+	bytes protocol.ByteCount
+}
+
+// gccSender is a delay-based rate controller modeled after Google Congestion Control
+// (draft-ietf-rmcat-gcc-02), driven by sender-side RTT samples instead of
+// receiver feedback.
+type gccSender struct {
+	rttStats        *utils.RTTStats
+	pacer           *pacer
+	trendline       *trendlineEstimator
+	maxDatagramSize protocol.ByteCount
+
+	state         rateControlState
+	delayRate     bandwidth
+	lossRate      bandwidth
+	lastUpdate    monotime.Time
+	lastDecrease  monotime.Time
+	lastAckTime   monotime.Time
+	ackedSamples  []ackedBytesSample
+	ackedTotal    protocol.ByteCount
+	capacityAvg   float64 // kbit/s, -1 if unknown
+	capacityVar   float64
+	lossCount     int
+	ackCount      int
+	lossWindowEnd monotime.Time
+
+	largestSent protocol.PacketNumber
+
+	qlogger   qlogwriter.Recorder
+	lastState qlog.CongestionState
+}
+
+var _ SendAlgorithm = &gccSender{}
+
+// NewGCCSender makes a new delay-based GCC-style sender.
+func NewGCCSender(rttStats *utils.RTTStats, initialMaxDatagramSize protocol.ByteCount, qlogger qlogwriter.Recorder) *gccSender {
+	c := &gccSender{
+		rttStats:        rttStats,
+		pacer:           newPacer(initialMaxDatagramSize),
+		trendline:       newTrendlineEstimator(),
+		maxDatagramSize: initialMaxDatagramSize,
+		state:           rcIncrease,
+		delayRate:       gccInitialRate,
+		lossRate:        gccMaxRate,
+		capacityAvg:     -1,
+		largestSent:     protocol.InvalidPacketNumber,
+		qlogger:         qlogger,
+	}
+	if qlogger != nil {
+		c.lastState = qlogStateIncrease
+		qlogger.RecordEvent(qlog.CongestionStateUpdated{State: qlogStateIncrease})
+	}
+	return c
+}
+
+func (c *gccSender) targetRate() bandwidth {
+	return max(gccMinRate, min(c.delayRate, c.lossRate))
+}
+
+func (c *gccSender) pacerRate() bandwidth {
+	return bandwidth(float64(c.targetRate()) * gccPacingFactor)
+}
+
+func (c *gccSender) TimeUntilSend() monotime.Time {
+	return c.pacer.TimeUntilSend(c.pacerRate())
+}
+
+func (c *gccSender) HasPacingBudget(now monotime.Time) bool {
+	return c.pacer.Budget(now, c.pacerRate()) >= c.maxDatagramSize
+}
+
+func (c *gccSender) OnPacketSent(sentTime monotime.Time, pn protocol.PacketNumber, bytes protocol.ByteCount, isRetransmittable bool) {
+	c.pacer.SentPacket(sentTime, bytes, c.pacerRate())
+	if isRetransmittable {
+		c.largestSent = pn
+	}
+}
+
+func (c *gccSender) CanSend(bytesInFlight protocol.ByteCount) bool {
+	return bytesInFlight < c.GetCongestionWindow()
+}
+
+// GetCongestionWindow bounds the bytes in flight to a few RTTs worth of the target rate.
+func (c *gccSender) GetCongestionWindow() protocol.ByteCount {
+	rtt := c.rttStats.SmoothedRTT()
+	if rtt == 0 {
+		return initialCongestionWindow * c.maxDatagramSize
+	}
+	bdp := protocol.ByteCount(uint64(c.targetRate()/bytesPerSecond) * uint64(rtt) / uint64(time.Second))
+	return max(gccCwndRTTs*bdp, gccMinCwndPackets*c.maxDatagramSize)
+}
+
+func (c *gccSender) MaybeExitSlowStart() {}
+
+func (c *gccSender) OnPacketAcked(_ protocol.PacketNumber, ackedBytes, _ protocol.ByteCount) {
+	c.ackCount++
+	if c.lastAckTime.IsZero() {
+		return
+	}
+	c.ackedTotal += ackedBytes
+	if n := len(c.ackedSamples); n > 0 && c.ackedSamples[n-1].t == c.lastAckTime {
+		c.ackedSamples[n-1].bytes += ackedBytes
+	} else {
+		c.ackedSamples = append(c.ackedSamples, ackedBytesSample{t: c.lastAckTime, bytes: ackedBytes})
+	}
+}
+
+func (c *gccSender) OnRTTSample(sendTime, ackTime monotime.Time, rtt time.Duration) {
+	c.lastAckTime = ackTime
+	c.pruneAckedSamples(ackTime)
+	c.maybeUpdateLossRate(ackTime)
+	if c.trendline.OnSample(sendTime, ackTime, rtt) {
+		c.updateDelayRate(ackTime)
+	}
+}
+
+func (c *gccSender) pruneAckedSamples(now monotime.Time) {
+	i := 0
+	for i < len(c.ackedSamples) && now.Sub(c.ackedSamples[i].t) > gccAckedRateWindow {
+		c.ackedTotal -= c.ackedSamples[i].bytes
+		i++
+	}
+	if i > 0 {
+		c.ackedSamples = append(c.ackedSamples[:0], c.ackedSamples[i:]...)
+	}
+}
+
+// ackedRate returns the acknowledged throughput over the last gccAckedRateWindow, or 0 if unknown.
+func (c *gccSender) ackedRate(now monotime.Time) bandwidth {
+	if len(c.ackedSamples) == 0 {
+		return 0
+	}
+	span := now.Sub(c.ackedSamples[0].t)
+	if span < gccMinAckedRateSpan {
+		return 0
+	}
+	return bandwidthFromDelta(c.ackedTotal, span)
+}
+
+func (c *gccSender) updateDelayRate(now monotime.Time) {
+	usage := c.trendline.Usage()
+	acked := c.ackedRate(now)
+	switch usage {
+	case usageOverusing:
+		c.state = rcDecrease
+	case usageUnderusing:
+		c.state = rcHold
+	default:
+		if c.state == rcHold {
+			c.state = rcIncrease
+		}
+	}
+
+	dt := time.Duration(0)
+	if !c.lastUpdate.IsZero() {
+		dt = min(now.Sub(c.lastUpdate), time.Second)
+	}
+	c.lastUpdate = now
+
+	switch c.state {
+	case rcIncrease:
+		if acked > 0 && c.capacityAvg >= 0 {
+			kbps := float64(acked) / 1000
+			if kbps > c.capacityAvg+3*c.capacityStd() {
+				c.capacityAvg = -1
+			}
+		}
+		if c.capacityAvg >= 0 {
+			c.delayRate += c.additiveIncrease(dt)
+		} else {
+			c.delayRate = bandwidth(float64(c.delayRate) * math.Pow(gccMultiplicativeInc, dt.Seconds()))
+		}
+		if acked > 0 {
+			c.delayRate = min(c.delayRate, bandwidth(gccMaxIncreaseFactor*float64(acked))+10_000*bitsPerSecond)
+		}
+		c.maybeQlogState(qlogStateIncrease, usage.String())
+	case rcDecrease:
+		srtt := c.rttStats.SmoothedRTT()
+		if c.lastDecrease.IsZero() || now.Sub(c.lastDecrease) >= srtt {
+			base := c.delayRate
+			if acked > 0 {
+				base = acked
+				c.updateCapacity(float64(acked) / 1000)
+			}
+			c.delayRate = min(c.delayRate, bandwidth(gccBeta*float64(base)))
+			c.lastDecrease = now
+		}
+		c.state = rcHold
+		c.maybeQlogState(qlogStateDecrease, usage.String())
+	case rcHold:
+		c.maybeQlogState(qlogStateHold, usage.String())
+	}
+	c.delayRate = min(max(c.delayRate, gccMinRate), gccMaxRate)
+}
+
+// additiveIncrease adds about one packet per response time (RTT + 100ms).
+func (c *gccSender) additiveIncrease(dt time.Duration) bandwidth {
+	responseTime := c.rttStats.SmoothedRTT() + 100*time.Millisecond
+	perSecond := float64(c.maxDatagramSize*8) / responseTime.Seconds()
+	return bandwidth(max(perSecond, 4000) * dt.Seconds())
+}
+
+func (c *gccSender) updateCapacity(kbps float64) {
+	if c.capacityAvg < 0 {
+		c.capacityAvg = kbps
+		c.capacityVar = 0.4
+		return
+	}
+	c.capacityAvg = (1-gccCapacityAlpha)*c.capacityAvg + gccCapacityAlpha*kbps
+	norm := max(c.capacityAvg, 1)
+	c.capacityVar = (1-gccCapacityAlpha)*c.capacityVar + gccCapacityAlpha*(c.capacityAvg-kbps)*(c.capacityAvg-kbps)/norm
+	c.capacityVar = min(max(c.capacityVar, 0.4), 2.5)
+}
+
+func (c *gccSender) capacityStd() float64 {
+	return math.Sqrt(c.capacityVar * c.capacityAvg)
+}
+
+func (c *gccSender) maybeUpdateLossRate(now monotime.Time) {
+	if c.lossWindowEnd.IsZero() {
+		c.lossWindowEnd = now.Add(max(c.rttStats.SmoothedRTT(), 100*time.Millisecond))
+		return
+	}
+	if now.Before(c.lossWindowEnd) || c.lossCount+c.ackCount < gccLossWindowPackets {
+		return
+	}
+	loss := float64(c.lossCount) / float64(c.lossCount+c.ackCount)
+	switch {
+	case loss > gccLossHigh:
+		c.lossRate = bandwidth(float64(c.targetRate()) * (1 - 0.5*loss))
+	case loss < gccLossLow:
+		if c.lossRate < gccMaxRate {
+			c.lossRate = bandwidth(float64(c.lossRate) * gccLossIncrease)
+			if c.lossRate > c.delayRate {
+				c.lossRate = gccMaxRate
+			}
+		}
+	}
+	c.lossCount, c.ackCount = 0, 0
+	c.lossWindowEnd = now.Add(max(c.rttStats.SmoothedRTT(), 100*time.Millisecond))
+}
+
+func (c *gccSender) OnCongestionEvent(protocol.PacketNumber) { c.lossCount++ }
+
+func (c *gccSender) OnECNCongestionEvent(protocol.PacketNumber) { c.lossCount++ }
+
+func (c *gccSender) OnSpuriousLoss(protocol.PacketNumber) {
+	if c.lossCount > 0 {
+		c.lossCount--
+	}
+}
+
+func (c *gccSender) SetMaxDatagramSize(s protocol.ByteCount) {
+	c.maxDatagramSize = s
+	c.pacer.SetMaxDatagramSize(s)
+}
+
+func (c *gccSender) PacingRate() uint64 { return uint64(c.targetRate() / bitsPerSecond) }
+
+func (c *gccSender) maybeQlogState(s qlog.CongestionState, trigger string) {
+	if c.qlogger == nil || s == c.lastState {
+		return
+	}
+	c.qlogger.RecordEvent(qlog.CongestionStateUpdated{State: s, Trigger: trigger})
+	c.lastState = s
+}

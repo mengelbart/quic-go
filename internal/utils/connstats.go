@@ -6,6 +6,7 @@ import "sync/atomic"
 // ConnectionStats struct in connection.go for more information
 type ConnectionStats struct {
 	CongestionWindow atomic.Uint64
+	PacingRate       atomic.Uint64
 
 	BytesSent       atomic.Uint64
 	PacketsSent     atomic.Uint64
