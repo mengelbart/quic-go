@@ -31,7 +31,12 @@ const (
 	gccRateBucketFactor               = 1.15                  // bucket fill rate relative to the target
 	gccStandingQueueMin               = 25 * time.Millisecond
 	gccRampSkipOnReset                = 1500 * time.Millisecond
+	gccRampSkipOnProbe                = time.Second
 	gccBacklogTimeout                 = 100 * time.Millisecond
+	gccBandApproach                   = 500 * time.Millisecond // time constant for refilling up to a known capacity
+	gccBandProbe                      = time.Second            // probe for more capacity after this long near the estimate without congestion
+	gccEmptyQueue                     = 10 * time.Millisecond  // network queue considered empty below this
+	gccBacklogDrainFactor             = 0.95                   // of the capacity estimate
 	gccRecentRTTWindow                = 100 * time.Millisecond
 	gccMaxMultiplicativeInc           = 0.3 // per second
 )
@@ -128,6 +133,7 @@ type gccSender struct {
 
 	recentRTTs []rttSample
 	rampStart  monotime.Time // start of the multiplicative ramp: last decrease or capacity estimate reset
+	bandSince  monotime.Time // when the rate entered the capacity band, zero if outside
 
 	largestSent protocol.PacketNumber
 	// Losses of packets sent before the last decrease don't trigger another one.
@@ -192,8 +198,16 @@ func (c *gccSender) HasPacingBudget(now monotime.Time) bool {
 }
 
 // bucketFillRate returns the bucket's fill rate in bytes per second.
+// While the network queue is empty, a backlog may drain at up to
+// gccBacklogDrainFactor times the capacity estimate.
 func (c *gccSender) bucketFillRate() float64 {
-	return float64(c.targetRate()/bytesPerSecond) * gccRateBucketFactor
+	rate := float64(c.targetRate()/bytesPerSecond) * gccRateBucketFactor
+	if c.capacityAvg >= 0 {
+		if d, ok := c.queueDelay(); ok && d < gccEmptyQueue {
+			rate = max(rate, gccBacklogDrainFactor*c.capacityAvg*1000/8)
+		}
+	}
+	return rate
 }
 
 func (c *gccSender) rateBucketSize() float64 {
@@ -280,15 +294,22 @@ func (c *gccSender) addRecentRTT(now monotime.Time, rtt time.Duration) {
 // exceeds the path's minimum RTT by more than max(gccStandingQueueMin, minRTT/2).
 // The windowed minimum filters out ack delay jitter.
 func (c *gccSender) standingQueue() bool {
+	d, ok := c.queueDelay()
+	return ok && d > max(gccStandingQueueMin, c.rttStats.MinRTT()/2)
+}
+
+// queueDelay estimates the network queueing delay as the minimum RTT of the last
+// gccRecentRTTWindow minus the path's minimum RTT.
+func (c *gccSender) queueDelay() (time.Duration, bool) {
 	minRTT := c.rttStats.MinRTT()
 	if minRTT == 0 || len(c.recentRTTs) == 0 {
-		return false
+		return 0, false
 	}
 	recent := c.recentRTTs[0].rtt
 	for _, s := range c.recentRTTs[1:] {
 		recent = min(recent, s.rtt)
 	}
-	return recent-minRTT > max(gccStandingQueueMin, minRTT/2)
+	return recent - minRTT, true
 }
 
 func (c *gccSender) updateDelayRate(now monotime.Time) {
@@ -335,11 +356,35 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 		if !c.rampStart.IsZero() {
 			streak = now.Sub(c.rampStart)
 		}
-		// additive only near the capacity estimate, multiplicative below it
-		if c.capacityAvg >= 0 && float64(c.delayRate)*c.sendScale(now)/1000 > c.capacityAvg-3*c.capacityStd() {
-			c.delayRate += c.additiveIncrease(dt)
+		scale := c.sendScale(now)
+		inBand := c.capacityAvg >= 0 && float64(c.delayRate)*scale/1000 > c.capacityAvg-3*c.capacityStd()
+		if inBand {
+			if c.bandSince.IsZero() {
+				c.bandSince = now
+			}
+			if now.Sub(c.bandSince) > gccBandProbe && !c.standingQueue() {
+				// no congestion near the estimate for a while: probe for more capacity
+				c.capacityAvg = -1
+				c.rampStart = now.Add(-gccRampSkipOnProbe)
+				c.bandSince = 0
+				inBand = false
+				streak = gccRampSkipOnProbe
+			}
 		} else {
-			c.delayRate = bandwidth(float64(c.delayRate) * math.Pow(1+c.multiplicativeIncrease(streak), dt.Seconds()))
+			c.bandSince = 0
+		}
+		switch {
+		case inBand:
+			c.delayRate += c.additiveIncrease(dt)
+		default:
+			newRate := bandwidth(float64(c.delayRate) * math.Pow(1+c.multiplicativeIncrease(streak), dt.Seconds()))
+			if c.capacityAvg >= 0 {
+				// refill quickly up to the known capacity
+				bandLow := (c.capacityAvg - 3*c.capacityStd()) * 1000 / scale
+				approach := float64(c.delayRate) + (bandLow-float64(c.delayRate))*min(dt.Seconds()/gccBandApproach.Seconds(), 1)
+				newRate = max(newRate, bandwidth(approach))
+			}
+			c.delayRate = newRate
 		}
 		if acked > 0 {
 			c.delayRate = min(c.delayRate, bandwidth(gccMaxIncreaseFactor*float64(acked))+10_000*bitsPerSecond)
@@ -353,14 +398,23 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 			base = bandwidth(float64(acked) / c.sendScale(now))
 		}
 		c.state = rcHold
-		if newRate := bandwidth(gccBeta * float64(base)); newRate < c.delayRate {
-			if acked > 0 {
-				c.updateCapacity(float64(acked) / 1000)
-			}
+		oldAvg, oldVar := c.capacityAvg, c.capacityVar
+		if acked > 0 {
+			c.updateCapacity(float64(acked) / 1000)
+		}
+		newRate := bandwidth(gccBeta * float64(base))
+		if c.capacityAvg >= 0 && trigger != "standing_queue" {
+			// Don't cut below gccBeta * capacity: overuse while a queue drains would cascade otherwise.
+			// The estimate itself resets when the capacity drops.
+			newRate = max(newRate, bandwidth(gccBeta*c.capacityAvg*1000/c.sendScale(now)))
+		}
+		if newRate < c.delayRate {
 			c.delayRate = newRate
+			c.bandSince = 0
 			c.onDecrease(now)
 			c.maybeQlogState(qlogStateDecrease, trigger)
 		} else {
+			c.capacityAvg, c.capacityVar = oldAvg, oldVar
 			c.maybeQlogState(qlogStateHold, trigger)
 		}
 	case rcHold:
