@@ -145,7 +145,7 @@ func TestGCCDetectsModerateOveruseQuickly(t *testing.T) {
 	require.False(t, c.lastDecrease.IsZero())
 }
 
-func TestGCCBacklogSendRateBoundedByTarget(t *testing.T) {
+func TestGCCBacklogSendRateBounded(t *testing.T) {
 	c := NewGCCSender(utils.NewRTTStats(), 1200, nil)
 	target := c.PacingRate()
 	start := monotime.Now()
@@ -164,7 +164,7 @@ func TestGCCBacklogSendRateBoundedByTarget(t *testing.T) {
 		now = next
 	}
 	bucket := protocol.ByteCount(float64(target) / 8 * gccRateBucket.Seconds())
-	require.InDelta(t, float64(target)/8, float64(sent-bucket), 2*1200)
+	require.InDelta(t, gccRateBucketFactor*float64(target)/8, float64(sent-bucket), 2*1200)
 }
 
 func TestGCCPacingInvariant(t *testing.T) {
@@ -186,4 +186,26 @@ func TestGCCPacingInvariant(t *testing.T) {
 			require.True(t, c.HasPacingBudget(now))
 		}
 	}
+}
+
+func TestGCCStandingQueue(t *testing.T) {
+	rttStats := utils.NewRTTStats()
+	c := NewGCCSender(rttStats, 1200, nil)
+	start := monotime.Now()
+	var pn protocol.PacketNumber
+	interval := 9600 * time.Microsecond
+	gccDrive(c, rttStats, start, &pn, time.Second, interval, func(time.Duration) time.Duration { return 40 * time.Millisecond }, 0)
+	require.True(t, c.lastDecrease.IsZero())
+	before := c.PacingRate()
+	// full buffer: RTT is high but flat, so the trendline sees no gradient
+	gccDrive(c, rttStats, start, &pn, 500*time.Millisecond, interval, func(time.Duration) time.Duration { return 100 * time.Millisecond }, time.Second)
+	require.Equal(t, usageNormal, c.trendline.Usage())
+	require.False(t, c.lastDecrease.IsZero())
+	require.Less(t, c.PacingRate(), before)
+	// a queue below the threshold isn't a standing queue
+	c2 := NewGCCSender(utils.NewRTTStats(), 1200, nil)
+	pn = 0
+	gccDrive(c2, c2.rttStats, start, &pn, time.Second, interval, func(time.Duration) time.Duration { return 40 * time.Millisecond }, 0)
+	gccDrive(c2, c2.rttStats, start, &pn, 500*time.Millisecond, interval, func(time.Duration) time.Duration { return 60 * time.Millisecond }, time.Second)
+	require.False(t, c2.standingQueue())
 }

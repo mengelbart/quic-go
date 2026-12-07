@@ -28,8 +28,11 @@ const (
 	gccCwndRTTs                       = 2
 	gccPacerBurstPackets              = 2
 	gccRateBucket                     = 40 * time.Millisecond // burst allowance above the target rate
-	gccCapacityTimeout                = 2 * time.Second       // forget the capacity estimate without overuse
-	gccMaxMultiplicativeInc           = 0.3                   // per second
+	gccRateBucketFactor               = 1.15                  // bucket fill rate relative to the target
+	gccStandingQueueMin               = 25 * time.Millisecond
+	gccRecentRTTWindow                = 100 * time.Millisecond
+	gccCapacityTimeout                = 2 * time.Second // forget the capacity estimate without overuse
+	gccMaxMultiplicativeInc           = 0.3             // per second
 )
 
 type rateControlState uint8
@@ -45,6 +48,11 @@ const (
 	qlogStateHold     qlog.CongestionState = "hold"
 	qlogStateDecrease qlog.CongestionState = "decrease"
 )
+
+type rttSample struct {
+	t   monotime.Time
+	rtt time.Duration
+}
 
 type ackedBytesSample struct {
 	t     monotime.Time
@@ -78,6 +86,8 @@ type gccSender struct {
 	// while the pacer at gccPacingFactor spreads short bursts.
 	rateBudget     float64 // bytes, negative when in deficit
 	rateBudgetTime monotime.Time
+
+	recentRTTs []rttSample
 
 	largestSent protocol.PacketNumber
 	// Losses of packets sent before the last decrease don't trigger another one.
@@ -123,7 +133,7 @@ func (c *gccSender) pacerRate() bandwidth {
 func (c *gccSender) TimeUntilSend() monotime.Time {
 	t := c.pacer.TimeUntilSend(c.pacerRate())
 	if c.rateBudget < 0 && !c.rateBudgetTime.IsZero() {
-		bytesPerSec := float64(c.targetRate() / bytesPerSecond)
+		bytesPerSec := c.bucketFillRate()
 		refill := c.rateBudgetTime.Add(time.Duration(-c.rateBudget/bytesPerSec*float64(time.Second)) + time.Microsecond)
 		if t.IsZero() || refill.After(t) {
 			t = refill
@@ -137,6 +147,11 @@ func (c *gccSender) HasPacingBudget(now monotime.Time) bool {
 	return c.rateBudget >= 0 && c.pacer.Budget(now, c.pacerRate()) >= c.maxDatagramSize
 }
 
+// bucketFillRate returns the bucket's fill rate in bytes per second.
+func (c *gccSender) bucketFillRate() float64 {
+	return float64(c.targetRate()/bytesPerSecond) * gccRateBucketFactor
+}
+
 func (c *gccSender) rateBucketSize() float64 {
 	return max(float64(c.targetRate()/bytesPerSecond)*gccRateBucket.Seconds(), float64(2*c.maxDatagramSize))
 }
@@ -148,7 +163,7 @@ func (c *gccSender) refillRateBudget(now monotime.Time) {
 		return
 	}
 	if dt := now.Sub(c.rateBudgetTime); dt > 0 {
-		c.rateBudget = min(c.rateBudget+float64(c.targetRate()/bytesPerSecond)*dt.Seconds(), c.rateBucketSize())
+		c.rateBudget = min(c.rateBudget+c.bucketFillRate()*dt.Seconds(), c.rateBucketSize())
 		c.rateBudgetTime = now
 	}
 }
@@ -194,6 +209,7 @@ func (c *gccSender) OnPacketAcked(_ protocol.PacketNumber, ackedBytes, _ protoco
 func (c *gccSender) OnRTTSample(sendTime, ackTime monotime.Time, rtt time.Duration) {
 	c.lastAckTime = ackTime
 	c.lastSampleSend = sendTime
+	c.addRecentRTT(ackTime, rtt)
 	c.pruneAckedSamples(ackTime)
 	c.maybeUpdateLossRate(ackTime)
 	if c.trendline.OnSample(sendTime, ackTime, rtt) {
@@ -231,16 +247,51 @@ func (c *gccSender) ackedRate(now monotime.Time) bandwidth {
 	return bandwidthFromDelta(c.ackedTotal, span)
 }
 
+func (c *gccSender) addRecentRTT(now monotime.Time, rtt time.Duration) {
+	i := 0
+	for i < len(c.recentRTTs) && now.Sub(c.recentRTTs[i].t) > gccRecentRTTWindow {
+		i++
+	}
+	if i > 0 {
+		c.recentRTTs = append(c.recentRTTs[:0], c.recentRTTs[i:]...)
+	}
+	c.recentRTTs = append(c.recentRTTs, rttSample{t: now, rtt: rtt})
+}
+
+// standingQueue reports whether the minimum RTT of the last gccRecentRTTWindow
+// exceeds the path's minimum RTT by more than max(gccStandingQueueMin, minRTT/2).
+// The windowed minimum filters out ack delay jitter.
+func (c *gccSender) standingQueue() bool {
+	minRTT := c.rttStats.MinRTT()
+	if minRTT == 0 || len(c.recentRTTs) == 0 {
+		return false
+	}
+	recent := c.recentRTTs[0].rtt
+	for _, s := range c.recentRTTs[1:] {
+		recent = min(recent, s.rtt)
+	}
+	return recent-minRTT > max(gccStandingQueueMin, minRTT/2)
+}
+
 func (c *gccSender) updateDelayRate(now monotime.Time) {
 	usage := c.trendline.Usage()
 	acked := c.ackedRate(now)
-	switch usage {
-	case usageOverusing:
-		// Overuse seen by packets sent before the last decrease reflects the old rate.
-		if c.lastDecrease.IsZero() || c.lastSampleSend.After(c.lastDecrease) {
+	trigger := usage.String()
+	// Overuse seen by packets sent before the last decrease reflects the old rate.
+	canDecrease := c.lastDecrease.IsZero() || c.lastSampleSend.After(c.lastDecrease)
+	switch {
+	case usage == usageOverusing:
+		if canDecrease {
 			c.state = rcDecrease
 		}
-	case usageUnderusing:
+	case c.standingQueue():
+		trigger = "standing_queue"
+		if canDecrease && now.Sub(c.lastDecrease) >= c.rttStats.SmoothedRTT() {
+			c.state = rcDecrease
+		} else {
+			c.state = rcHold
+		}
+	case usage == usageUnderusing:
 		c.state = rcHold
 	default:
 		if c.state == rcHold {
@@ -273,7 +324,7 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 		if acked > 0 {
 			c.delayRate = min(c.delayRate, bandwidth(gccMaxIncreaseFactor*float64(acked))+10_000*bitsPerSecond)
 		}
-		c.maybeQlogState(qlogStateIncrease, usage.String())
+		c.maybeQlogState(qlogStateIncrease, trigger)
 	case rcDecrease:
 		base := c.delayRate
 		if acked > 0 {
@@ -286,12 +337,12 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 			}
 			c.delayRate = newRate
 			c.onDecrease(now)
-			c.maybeQlogState(qlogStateDecrease, usage.String())
+			c.maybeQlogState(qlogStateDecrease, trigger)
 		} else {
-			c.maybeQlogState(qlogStateHold, usage.String())
+			c.maybeQlogState(qlogStateHold, trigger)
 		}
 	case rcHold:
-		c.maybeQlogState(qlogStateHold, usage.String())
+		c.maybeQlogState(qlogStateHold, trigger)
 	}
 	c.delayRate = min(max(c.delayRate, gccMinRate), gccMaxRate)
 }
