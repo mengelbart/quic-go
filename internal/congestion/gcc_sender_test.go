@@ -77,3 +77,34 @@ func TestCongestionControlNames(t *testing.T) {
 	require.IsType(t, &gccSender{}, New(GCC, utils.NewRTTStats(), 1200, nil))
 	require.IsType(t, &renoSender{}, New("", utils.NewRTTStats(), 1200, nil))
 }
+
+func TestGCCMultiplicativeIncreaseRamp(t *testing.T) {
+	c := NewGCCSender(utils.NewRTTStats(), 1200, nil)
+	require.InDelta(t, 0.08, c.multiplicativeIncrease(0), 1e-9)
+	require.InDelta(t, 0.16, c.multiplicativeIncrease(time.Second), 1e-9)
+	require.InDelta(t, gccMaxMultiplicativeInc, c.multiplicativeIncrease(10*time.Second), 1e-9)
+}
+
+func TestGCCRecoversAfterCapacityIncrease(t *testing.T) {
+	rttStats := utils.NewRTTStats()
+	c := NewGCCSender(rttStats, 1200, nil)
+	start := monotime.Now()
+	var pn protocol.PacketNumber
+	interval := 9600 * time.Microsecond
+	stable := func(time.Duration) time.Duration { return 40 * time.Millisecond }
+	gccDrive(c, rttStats, start, &pn, 2*time.Second, interval, stable, 0)
+	gccDrive(c, rttStats, start, &pn, time.Second, interval, func(t time.Duration) time.Duration {
+		return 40*time.Millisecond + (t-2*time.Second)/10
+	}, 2*time.Second)
+	require.GreaterOrEqual(t, c.capacityAvg, 0.0)
+	low := c.PacingRate()
+	// app sends at the target rate, delay is stable again
+	offset := 3 * time.Second
+	for range 50 {
+		iv := time.Duration(float64(time.Second) * 1200 * 8 / float64(c.PacingRate()))
+		gccDrive(c, rttStats, start, &pn, 100*time.Millisecond, iv, func(time.Duration) time.Duration { return 40 * time.Millisecond }, offset)
+		offset += 100 * time.Millisecond
+	}
+	require.Less(t, c.capacityAvg, 0.0)
+	require.Greater(t, c.PacingRate(), 2*low)
+}

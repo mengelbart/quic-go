@@ -12,22 +12,25 @@ import (
 )
 
 const (
-	gccInitialRate       bandwidth = 1_000_000 * bitsPerSecond
-	gccMinRate           bandwidth = 50_000 * bitsPerSecond
-	gccMaxRate           bandwidth = 1_000_000_000 * bitsPerSecond
-	gccBeta                        = 0.85
-	gccMultiplicativeInc           = 1.08 // per second
-	gccMaxIncreaseFactor           = 1.5  // of the acked rate
-	gccPacingFactor                = 2.5
-	gccAckedRateWindow             = 500 * time.Millisecond
-	gccMinAckedRateSpan            = 150 * time.Millisecond
-	gccCapacityAlpha               = 0.05
-	gccLossWindowPackets           = 20
-	gccLossHigh                    = 0.10
-	gccLossLow                     = 0.02
-	gccLossIncrease                = 1.05
-	gccMinCwndPackets              = 4
-	gccCwndRTTs                    = 2
+	gccInitialRate          bandwidth = 1_000_000 * bitsPerSecond
+	gccMinRate              bandwidth = 50_000 * bitsPerSecond
+	gccMaxRate              bandwidth = 1_000_000_000 * bitsPerSecond
+	gccBeta                           = 0.85
+	gccMultiplicativeInc              = 1.08 // per second
+	gccMaxIncreaseFactor              = 1.5  // of the acked rate
+	gccPacingFactor                   = 2.5
+	gccAckedRateWindow                = 500 * time.Millisecond
+	gccMinAckedRateSpan               = 150 * time.Millisecond
+	gccCapacityAlpha                  = 0.05
+	gccLossWindowPackets              = 20
+	gccLossHigh                       = 0.10
+	gccLossLow                        = 0.02
+	gccLossIncrease                   = 1.05
+	gccMinCwndPackets                 = 4
+	gccCwndRTTs                       = 2
+	gccPacerBurstPackets              = 2
+	gccCapacityTimeout                = 2 * time.Second // forget the capacity estimate without overuse
+	gccMaxMultiplicativeInc           = 0.5             // per second
 )
 
 type rateControlState uint8
@@ -58,19 +61,21 @@ type gccSender struct {
 	trendline       *trendlineEstimator
 	maxDatagramSize protocol.ByteCount
 
-	state         rateControlState
-	delayRate     bandwidth
-	lossRate      bandwidth
-	lastUpdate    monotime.Time
-	lastDecrease  monotime.Time
-	lastAckTime   monotime.Time
-	ackedSamples  []ackedBytesSample
-	ackedTotal    protocol.ByteCount
-	capacityAvg   float64 // kbit/s, -1 if unknown
-	capacityVar   float64
-	lossCount     int
-	ackCount      int
-	lossWindowEnd monotime.Time
+	state          rateControlState
+	delayRate      bandwidth
+	lossRate       bandwidth
+	lastUpdate     monotime.Time
+	lastDecrease   monotime.Time
+	increaseStart  monotime.Time // start of the current streak without overuse
+	lastSampleSend monotime.Time
+	lastAckTime    monotime.Time
+	ackedSamples   []ackedBytesSample
+	ackedTotal     protocol.ByteCount
+	capacityAvg    float64 // kbit/s, -1 if unknown
+	capacityVar    float64
+	lossCount      int
+	ackCount       int
+	lossWindowEnd  monotime.Time
 
 	largestSent protocol.PacketNumber
 
@@ -82,9 +87,11 @@ var _ SendAlgorithm = &gccSender{}
 
 // NewGCCSender makes a new delay-based GCC-style sender.
 func NewGCCSender(rttStats *utils.RTTStats, initialMaxDatagramSize protocol.ByteCount, qlogger qlogwriter.Recorder) *gccSender {
+	p := newPacer(initialMaxDatagramSize)
+	p.maxBurstPackets = gccPacerBurstPackets
 	c := &gccSender{
 		rttStats:        rttStats,
-		pacer:           newPacer(initialMaxDatagramSize),
+		pacer:           p,
 		trendline:       newTrendlineEstimator(),
 		maxDatagramSize: initialMaxDatagramSize,
 		state:           rcIncrease,
@@ -155,6 +162,7 @@ func (c *gccSender) OnPacketAcked(_ protocol.PacketNumber, ackedBytes, _ protoco
 
 func (c *gccSender) OnRTTSample(sendTime, ackTime monotime.Time, rtt time.Duration) {
 	c.lastAckTime = ackTime
+	c.lastSampleSend = sendTime
 	c.pruneAckedSamples(ackTime)
 	c.maybeUpdateLossRate(ackTime)
 	if c.trendline.OnSample(sendTime, ackTime, rtt) {
@@ -190,7 +198,10 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 	acked := c.ackedRate(now)
 	switch usage {
 	case usageOverusing:
-		c.state = rcDecrease
+		// Overuse seen by packets sent before the last decrease reflects the old rate.
+		if c.lastDecrease.IsZero() || c.lastSampleSend.After(c.lastDecrease) {
+			c.state = rcDecrease
+		}
 	case usageUnderusing:
 		c.state = rcHold
 	default:
@@ -207,38 +218,46 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 
 	switch c.state {
 	case rcIncrease:
-		if acked > 0 && c.capacityAvg >= 0 {
-			kbps := float64(acked) / 1000
-			if kbps > c.capacityAvg+3*c.capacityStd() {
+		if c.increaseStart.IsZero() {
+			c.increaseStart = now
+		}
+		streak := now.Sub(c.increaseStart)
+		if c.capacityAvg >= 0 {
+			if streak > gccCapacityTimeout || (acked > 0 && float64(acked)/1000 > c.capacityAvg+3*c.capacityStd()) {
 				c.capacityAvg = -1
 			}
 		}
 		if c.capacityAvg >= 0 {
 			c.delayRate += c.additiveIncrease(dt)
 		} else {
-			c.delayRate = bandwidth(float64(c.delayRate) * math.Pow(gccMultiplicativeInc, dt.Seconds()))
+			c.delayRate = bandwidth(float64(c.delayRate) * math.Pow(1+c.multiplicativeIncrease(streak), dt.Seconds()))
 		}
 		if acked > 0 {
 			c.delayRate = min(c.delayRate, bandwidth(gccMaxIncreaseFactor*float64(acked))+10_000*bitsPerSecond)
 		}
 		c.maybeQlogState(qlogStateIncrease, usage.String())
 	case rcDecrease:
-		srtt := c.rttStats.SmoothedRTT()
-		if c.lastDecrease.IsZero() || now.Sub(c.lastDecrease) >= srtt {
-			base := c.delayRate
-			if acked > 0 {
-				base = acked
-				c.updateCapacity(float64(acked) / 1000)
-			}
-			c.delayRate = min(c.delayRate, bandwidth(gccBeta*float64(base)))
-			c.lastDecrease = now
+		base := c.delayRate
+		if acked > 0 {
+			base = acked
+			c.updateCapacity(float64(acked) / 1000)
 		}
+		c.delayRate = min(c.delayRate, bandwidth(gccBeta*float64(base)))
+		c.lastDecrease = now
+		c.increaseStart = 0
 		c.state = rcHold
 		c.maybeQlogState(qlogStateDecrease, usage.String())
 	case rcHold:
+		c.increaseStart = 0
 		c.maybeQlogState(qlogStateHold, usage.String())
 	}
 	c.delayRate = min(max(c.delayRate, gccMinRate), gccMaxRate)
+}
+
+// multiplicativeIncrease returns the relative increase per second: 8%, doubling
+// every second without overuse, up to gccMaxMultiplicativeInc.
+func (c *gccSender) multiplicativeIncrease(streak time.Duration) float64 {
+	return min((gccMultiplicativeInc-1)*math.Pow(2, streak.Seconds()), gccMaxMultiplicativeInc)
 }
 
 // additiveIncrease adds about one packet per response time (RTT + 100ms).
