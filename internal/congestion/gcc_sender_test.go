@@ -166,3 +166,24 @@ func TestGCCBacklogSendRateBoundedByTarget(t *testing.T) {
 	bucket := protocol.ByteCount(float64(target) / 8 * gccRateBucket.Seconds())
 	require.InDelta(t, float64(target)/8, float64(sent-bucket), 2*1200)
 }
+
+func TestGCCPacingInvariant(t *testing.T) {
+	// synctest bubbles use negative monotonic times
+	for _, start := range []monotime.Time{monotime.Now(), monotime.Time(-849992393932216677)} {
+		c := NewGCCSender(utils.NewRTTStats(), 1200, nil)
+		now := start
+		var pn protocol.PacketNumber
+		for range 1000 {
+			if c.HasPacingBudget(now) {
+				c.OnPacketSent(now, pn, 1200, true)
+				pn++
+				continue
+			}
+			next := c.TimeUntilSend()
+			require.False(t, next.IsZero())
+			require.True(t, next.After(now))
+			now = next
+			require.True(t, c.HasPacingBudget(now))
+		}
+	}
+}

@@ -125,7 +125,7 @@ func (c *gccSender) TimeUntilSend() monotime.Time {
 	if c.rateBudget < 0 && !c.rateBudgetTime.IsZero() {
 		bytesPerSec := float64(c.targetRate() / bytesPerSecond)
 		refill := c.rateBudgetTime.Add(time.Duration(-c.rateBudget/bytesPerSec*float64(time.Second)) + time.Microsecond)
-		if refill.After(t) {
+		if t.IsZero() || refill.After(t) {
 			t = refill
 		}
 	}
