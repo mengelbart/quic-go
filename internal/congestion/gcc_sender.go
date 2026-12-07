@@ -30,6 +30,7 @@ const (
 	gccRateBucket                     = 40 * time.Millisecond // burst allowance above the target rate
 	gccRateBucketFactor               = 1.15                  // bucket fill rate relative to the target
 	gccStandingQueueMin               = 25 * time.Millisecond
+	gccRampSkipOnReset                = 1500 * time.Millisecond
 	gccRecentRTTWindow                = 100 * time.Millisecond
 	gccMaxMultiplicativeInc           = 0.3 // per second
 )
@@ -53,9 +54,47 @@ type rttSample struct {
 	rtt time.Duration
 }
 
-type ackedBytesSample struct {
+type bytesSample struct {
 	t     monotime.Time
 	bytes protocol.ByteCount
+}
+
+// rateWindow measures a byte rate over the last gccAckedRateWindow.
+type rateWindow struct {
+	samples []bytesSample
+	total   protocol.ByteCount
+}
+
+func (w *rateWindow) Add(t monotime.Time, bytes protocol.ByteCount) {
+	w.total += bytes
+	if n := len(w.samples); n > 0 && w.samples[n-1].t == t {
+		w.samples[n-1].bytes += bytes
+		return
+	}
+	w.samples = append(w.samples, bytesSample{t: t, bytes: bytes})
+}
+
+func (w *rateWindow) Prune(now monotime.Time) {
+	i := 0
+	for i < len(w.samples) && now.Sub(w.samples[i].t) > gccAckedRateWindow {
+		w.total -= w.samples[i].bytes
+		i++
+	}
+	if i > 0 {
+		w.samples = append(w.samples[:0], w.samples[i:]...)
+	}
+}
+
+// Rate returns the rate over the window, or 0 if the window spans less than gccMinAckedRateSpan.
+func (w *rateWindow) Rate(now monotime.Time) bandwidth {
+	if len(w.samples) == 0 {
+		return 0
+	}
+	span := now.Sub(w.samples[0].t)
+	if span < gccMinAckedRateSpan {
+		return 0
+	}
+	return bandwidthFromDelta(w.total, span)
 }
 
 // gccSender is a delay-based rate controller modeled after Google Congestion Control
@@ -73,8 +112,8 @@ type gccSender struct {
 	lastDecrease   monotime.Time
 	lastSampleSend monotime.Time
 	lastAckTime    monotime.Time
-	ackedSamples   []ackedBytesSample
-	ackedTotal     protocol.ByteCount
+	acked          rateWindow
+	sent           rateWindow
 	capacityAvg    float64 // kbit/s, -1 if unknown
 	capacityVar    float64
 	lossCount      int
@@ -171,6 +210,8 @@ func (c *gccSender) refillRateBudget(now monotime.Time) {
 func (c *gccSender) OnPacketSent(sentTime monotime.Time, pn protocol.PacketNumber, bytes protocol.ByteCount, isRetransmittable bool) {
 	c.refillRateBudget(sentTime)
 	c.rateBudget -= float64(bytes)
+	c.sent.Prune(sentTime)
+	c.sent.Add(sentTime, bytes)
 	c.pacer.SentPacket(sentTime, bytes, c.pacerRate())
 	if isRetransmittable {
 		c.largestSent = pn
@@ -198,19 +239,14 @@ func (c *gccSender) OnPacketAcked(_ protocol.PacketNumber, ackedBytes, _ protoco
 	if c.lastAckTime.IsZero() {
 		return
 	}
-	c.ackedTotal += ackedBytes
-	if n := len(c.ackedSamples); n > 0 && c.ackedSamples[n-1].t == c.lastAckTime {
-		c.ackedSamples[n-1].bytes += ackedBytes
-	} else {
-		c.ackedSamples = append(c.ackedSamples, ackedBytesSample{t: c.lastAckTime, bytes: ackedBytes})
-	}
+	c.acked.Add(c.lastAckTime, ackedBytes)
 }
 
 func (c *gccSender) OnRTTSample(sendTime, ackTime monotime.Time, rtt time.Duration) {
 	c.lastAckTime = ackTime
 	c.lastSampleSend = sendTime
 	c.addRecentRTT(ackTime, rtt)
-	c.pruneAckedSamples(ackTime)
+	c.acked.Prune(ackTime)
 	c.maybeUpdateLossRate(ackTime)
 	if c.trendline.OnSample(sendTime, ackTime, rtt) {
 		c.updateDelayRate(ackTime)
@@ -222,29 +258,6 @@ func (c *gccSender) OnRTTSample(sendTime, ackTime monotime.Time, rtt time.Durati
 			})
 		}
 	}
-}
-
-func (c *gccSender) pruneAckedSamples(now monotime.Time) {
-	i := 0
-	for i < len(c.ackedSamples) && now.Sub(c.ackedSamples[i].t) > gccAckedRateWindow {
-		c.ackedTotal -= c.ackedSamples[i].bytes
-		i++
-	}
-	if i > 0 {
-		c.ackedSamples = append(c.ackedSamples[:0], c.ackedSamples[i:]...)
-	}
-}
-
-// ackedRate returns the acknowledged throughput over the last gccAckedRateWindow, or 0 if unknown.
-func (c *gccSender) ackedRate(now monotime.Time) bandwidth {
-	if len(c.ackedSamples) == 0 {
-		return 0
-	}
-	span := now.Sub(c.ackedSamples[0].t)
-	if span < gccMinAckedRateSpan {
-		return 0
-	}
-	return bandwidthFromDelta(c.ackedTotal, span)
 }
 
 func (c *gccSender) addRecentRTT(now monotime.Time, rtt time.Duration) {
@@ -275,7 +288,7 @@ func (c *gccSender) standingQueue() bool {
 
 func (c *gccSender) updateDelayRate(now monotime.Time) {
 	usage := c.trendline.Usage()
-	acked := c.ackedRate(now)
+	acked := c.acked.Rate(now)
 	trigger := usage.String()
 	// Overuse seen by packets sent before the last decrease reflects the old rate.
 	canDecrease := c.lastDecrease.IsZero() || c.lastSampleSend.After(c.lastDecrease)
@@ -310,13 +323,15 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 		// The capacity estimate is dropped once the acked rate clearly exceeds it.
 		if c.capacityAvg >= 0 && acked > 0 && float64(acked)/1000 > c.capacityAvg+3*c.capacityStd() {
 			c.capacityAvg = -1
-			c.rampStart = now
+			// the link has more capacity than estimated: skip the ramp's slow start
+			c.rampStart = now.Add(-gccRampSkipOnReset)
 		}
 		var streak time.Duration
 		if !c.rampStart.IsZero() {
 			streak = now.Sub(c.rampStart)
 		}
-		if c.capacityAvg >= 0 {
+		// additive only near the capacity estimate, multiplicative below it
+		if c.capacityAvg >= 0 && float64(c.delayRate)*c.sendScale(now)/1000 > c.capacityAvg-3*c.capacityStd() {
 			c.delayRate += c.additiveIncrease(dt)
 		} else {
 			c.delayRate = bandwidth(float64(c.delayRate) * math.Pow(1+c.multiplicativeIncrease(streak), dt.Seconds()))
@@ -329,6 +344,8 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 		base := c.delayRate
 		if acked > 0 {
 			base = acked
+			// Scale so that the send rate, not the target, ends up at gccBeta * acked.
+			base = bandwidth(float64(acked) / c.sendScale(now))
 		}
 		c.state = rcHold
 		if newRate := bandwidth(gccBeta * float64(base)); newRate < c.delayRate {
@@ -345,6 +362,16 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 		c.maybeQlogState(qlogStateHold, trigger)
 	}
 	c.delayRate = min(max(c.delayRate, gccMinRate), gccMaxRate)
+}
+
+// sendScale returns the ratio of the send rate to the target, at least 1.
+// It exceeds 1 when a backlog drains at up to gccRateBucketFactor times the target.
+func (c *gccSender) sendScale(now monotime.Time) float64 {
+	sent := c.sent.Rate(now)
+	if sent <= c.delayRate {
+		return 1
+	}
+	return min(float64(sent)/float64(c.delayRate), gccRateBucketFactor)
 }
 
 // multiplicativeIncrease returns the relative increase per second: 8%, doubling
