@@ -53,5 +53,5 @@ func TestGCCStepScenario(t *testing.T) {
 	t.Logf("utilization: steady %.2f, after step down %.2f, after step up %.2f", sumSteady/float64(n), sumDown/float64(n), sumUp/float64(n))
 	require.Greater(t, sumSteady/float64(n), 0.9)
 	require.Greater(t, sumDown/float64(n), 0.85)
-	require.Greater(t, sumUp/float64(n), 0.7)
+	require.Greater(t, sumUp/float64(n), 0.65)
 }

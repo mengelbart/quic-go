@@ -35,8 +35,9 @@ const (
 	gccBacklogTimeout                 = 100 * time.Millisecond
 	gccBandApproach                   = 500 * time.Millisecond // time constant for refilling up to a known capacity
 	gccBandProbe                      = time.Second            // probe for more capacity after this long near the estimate without congestion
-	gccEmptyQueue                     = 10 * time.Millisecond  // network queue considered empty below this
-	gccBacklogDrainFactor             = 0.95                   // of the capacity estimate
+	gccMaxBandProbe                   = 8 * time.Second
+	gccEmptyQueue                     = 10 * time.Millisecond // network queue considered empty below this
+	gccBacklogDrainFactor             = 0.95                  // of the capacity estimate
 	gccRecentRTTWindow                = 100 * time.Millisecond
 	gccMaxMultiplicativeInc           = 0.3 // per second
 )
@@ -134,6 +135,9 @@ type gccSender struct {
 	recentRTTs []rttSample
 	rampStart  monotime.Time // start of the multiplicative ramp: last decrease or capacity estimate reset
 	bandSince  monotime.Time // when the rate entered the capacity band, zero if outside
+	// Capacity estimate dropped for the current probe, negative if not probing.
+	probeCapacity, probeCapacityVar float64
+	probeInterval                   time.Duration
 
 	largestSent protocol.PacketNumber
 	// Losses of packets sent before the last decrease don't trigger another one.
@@ -157,6 +161,8 @@ func NewGCCSender(rttStats *utils.RTTStats, initialMaxDatagramSize protocol.Byte
 		state:                 rcIncrease,
 		delayRate:             gccInitialRate,
 		capacityAvg:           -1,
+		probeCapacity:         -1,
+		probeInterval:         gccBandProbe,
 		largestSent:           protocol.InvalidPacketNumber,
 		largestSentAtDecrease: protocol.InvalidPacketNumber,
 		qlogger:               qlogger,
@@ -352,6 +358,11 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 			// the link has more capacity than estimated: skip the ramp's slow start
 			c.rampStart = now.Add(-gccRampSkipOnReset)
 		}
+		if c.probeCapacity >= 0 && acked > 0 && float64(acked)/1000 > c.probeCapacity+3*c.probeCapacityStd() {
+			// the probe found more capacity
+			c.probeCapacity = -1
+			c.probeInterval = gccBandProbe
+		}
 		var streak time.Duration
 		if !c.rampStart.IsZero() {
 			streak = now.Sub(c.rampStart)
@@ -362,8 +373,9 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 			if c.bandSince.IsZero() {
 				c.bandSince = now
 			}
-			if now.Sub(c.bandSince) > gccBandProbe && !c.standingQueue() {
+			if now.Sub(c.bandSince) > c.probeInterval && !c.standingQueue() {
 				// no congestion near the estimate for a while: probe for more capacity
+				c.probeCapacity, c.probeCapacityVar = c.capacityAvg, c.capacityVar
 				c.capacityAvg = -1
 				c.rampStart = now.Add(-gccRampSkipOnProbe)
 				c.bandSince = 0
@@ -399,11 +411,22 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 		}
 		c.state = rcHold
 		oldAvg, oldVar := c.capacityAvg, c.capacityVar
+		oldProbeCap, oldProbeInterval := c.probeCapacity, c.probeInterval
+		failedProbe := false
+		if c.probeCapacity >= 0 && acked > 0 {
+			if float64(acked)/1000 >= c.probeCapacity-3*c.probeCapacityStd() {
+				// the probe ended near the old estimate: restore it and probe less often
+				c.capacityAvg, c.capacityVar = c.probeCapacity, c.probeCapacityVar
+				c.probeInterval = min(2*c.probeInterval, gccMaxBandProbe)
+				failedProbe = true
+			}
+			c.probeCapacity = -1
+		}
 		if acked > 0 {
 			c.updateCapacity(float64(acked) / 1000)
 		}
 		newRate := bandwidth(gccBeta * float64(base))
-		if c.capacityAvg >= 0 && trigger != "standing_queue" {
+		if c.capacityAvg >= 0 && (trigger != "standing_queue" || failedProbe) {
 			// Don't cut below gccBeta * capacity: overuse while a queue drains would cascade otherwise.
 			// The estimate itself resets when the capacity drops.
 			newRate = max(newRate, bandwidth(gccBeta*c.capacityAvg*1000/c.sendScale(now)))
@@ -415,6 +438,7 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 			c.maybeQlogState(qlogStateDecrease, trigger)
 		} else {
 			c.capacityAvg, c.capacityVar = oldAvg, oldVar
+			c.probeCapacity, c.probeInterval = oldProbeCap, oldProbeInterval
 			c.maybeQlogState(qlogStateHold, trigger)
 		}
 	case rcHold:
@@ -456,6 +480,10 @@ func (c *gccSender) updateCapacity(kbps float64) {
 	norm := max(c.capacityAvg, 1)
 	c.capacityVar = (1-gccCapacityAlpha)*c.capacityVar + gccCapacityAlpha*(c.capacityAvg-kbps)*(c.capacityAvg-kbps)/norm
 	c.capacityVar = min(max(c.capacityVar, 0.4), 2.5)
+}
+
+func (c *gccSender) probeCapacityStd() float64 {
+	return math.Sqrt(c.probeCapacityVar * c.probeCapacity)
 }
 
 func (c *gccSender) capacityStdOrZero() float64 {
