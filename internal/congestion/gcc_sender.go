@@ -31,6 +31,7 @@ const (
 	gccRateBucketFactor               = 1.15                  // bucket fill rate relative to the target
 	gccStandingQueueMin               = 25 * time.Millisecond
 	gccRampSkipOnReset                = 1500 * time.Millisecond
+	gccBacklogTimeout                 = 100 * time.Millisecond
 	gccRecentRTTWindow                = 100 * time.Millisecond
 	gccMaxMultiplicativeInc           = 0.3 // per second
 )
@@ -113,8 +114,8 @@ type gccSender struct {
 	lastSampleSend monotime.Time
 	lastAckTime    monotime.Time
 	acked          rateWindow
-	sent           rateWindow
-	capacityAvg    float64 // kbit/s, -1 if unknown
+	bucketLimited  monotime.Time // last time the rate bucket blocked sending
+	capacityAvg    float64       // kbit/s, -1 if unknown
 	capacityVar    float64
 	lossCount      int
 	ackCount       int
@@ -183,7 +184,11 @@ func (c *gccSender) TimeUntilSend() monotime.Time {
 
 func (c *gccSender) HasPacingBudget(now monotime.Time) bool {
 	c.refillRateBudget(now)
-	return c.rateBudget >= 0 && c.pacer.Budget(now, c.pacerRate()) >= c.maxDatagramSize
+	if c.rateBudget < 0 {
+		c.bucketLimited = now
+		return false
+	}
+	return c.pacer.Budget(now, c.pacerRate()) >= c.maxDatagramSize
 }
 
 // bucketFillRate returns the bucket's fill rate in bytes per second.
@@ -210,8 +215,6 @@ func (c *gccSender) refillRateBudget(now monotime.Time) {
 func (c *gccSender) OnPacketSent(sentTime monotime.Time, pn protocol.PacketNumber, bytes protocol.ByteCount, isRetransmittable bool) {
 	c.refillRateBudget(sentTime)
 	c.rateBudget -= float64(bytes)
-	c.sent.Prune(sentTime)
-	c.sent.Add(sentTime, bytes)
 	c.pacer.SentPacket(sentTime, bytes, c.pacerRate())
 	if isRetransmittable {
 		c.largestSent = pn
@@ -255,6 +258,8 @@ func (c *gccSender) OnRTTSample(sendTime, ackTime monotime.Time, rtt time.Durati
 				ModifiedTrend: c.trendline.modifiedTrend,
 				Threshold:     c.trendline.threshold,
 				Usage:         c.trendline.Usage().String(),
+				CapacityKbps:  c.capacityAvg,
+				CapacityStd:   c.capacityStdOrZero(),
 			})
 		}
 	}
@@ -364,14 +369,13 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 	c.delayRate = min(max(c.delayRate, gccMinRate), gccMaxRate)
 }
 
-// sendScale returns the ratio of the send rate to the target, at least 1.
-// It exceeds 1 when a backlog drains at up to gccRateBucketFactor times the target.
+// sendScale returns the ratio of the send rate to the target: gccRateBucketFactor
+// while a backlog drains through the rate bucket, 1 otherwise.
 func (c *gccSender) sendScale(now monotime.Time) float64 {
-	sent := c.sent.Rate(now)
-	if sent <= c.delayRate {
-		return 1
+	if !c.bucketLimited.IsZero() && now.Sub(c.bucketLimited) < gccBacklogTimeout {
+		return gccRateBucketFactor
 	}
-	return min(float64(sent)/float64(c.delayRate), gccRateBucketFactor)
+	return 1
 }
 
 // multiplicativeIncrease returns the relative increase per second: 8%, doubling
@@ -388,7 +392,8 @@ func (c *gccSender) additiveIncrease(dt time.Duration) bandwidth {
 }
 
 func (c *gccSender) updateCapacity(kbps float64) {
-	if c.capacityAvg < 0 {
+	// a sample far below the estimate means the capacity dropped
+	if c.capacityAvg < 0 || kbps < c.capacityAvg-3*c.capacityStd() {
 		c.capacityAvg = kbps
 		c.capacityVar = 0.4
 		return
@@ -397,6 +402,13 @@ func (c *gccSender) updateCapacity(kbps float64) {
 	norm := max(c.capacityAvg, 1)
 	c.capacityVar = (1-gccCapacityAlpha)*c.capacityVar + gccCapacityAlpha*(c.capacityAvg-kbps)*(c.capacityAvg-kbps)/norm
 	c.capacityVar = min(max(c.capacityVar, 0.4), 2.5)
+}
+
+func (c *gccSender) capacityStdOrZero() float64 {
+	if c.capacityAvg < 0 {
+		return 0
+	}
+	return c.capacityStd()
 }
 
 func (c *gccSender) capacityStd() float64 {

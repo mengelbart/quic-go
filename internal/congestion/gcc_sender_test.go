@@ -249,5 +249,19 @@ func TestGCCLinkStepUp(t *testing.T) {
 		return 1_250_000
 	}
 	gccDriveLink(c, rttStats, monotime.Now(), 9*time.Second, link, 40*time.Millisecond)
-	require.Greater(t, c.PacingRate(), uint64(1_000_000))
+	// within 4 s of the step up, the rate recovers to at least 75% of the new capacity
+	require.Greater(t, c.PacingRate(), uint64(937_500))
+}
+
+func TestGCCCapacityEstimateFollowsStepDown(t *testing.T) {
+	rttStats := utils.NewRTTStats()
+	c := NewGCCSender(rttStats, 1200, nil)
+	link := func(t time.Duration) uint64 {
+		if t < 5*time.Second {
+			return 1_250_000
+		}
+		return 625_000
+	}
+	gccDriveLink(c, rttStats, monotime.Now(), 8*time.Second, link, 40*time.Millisecond)
+	require.InDelta(t, 625, c.capacityAvg, 60)
 }

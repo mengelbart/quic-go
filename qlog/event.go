@@ -1092,6 +1092,8 @@ type GCCDelayDetectorUpdated struct {
 	ModifiedTrend float64 // ms
 	Threshold     float64 // ms
 	Usage         string
+	CapacityKbps  float64 // link capacity estimate, negative if unknown
+	CapacityStd   float64 // kbit/s
 }
 
 var _ qlogwriter.Event = GCCDelayDetectorUpdated{}
@@ -1107,6 +1109,12 @@ func (e GCCDelayDetectorUpdated) Encode(enc *jsontext.Encoder, _ time.Time) erro
 	h.WriteToken(jsontext.Float(e.Threshold))
 	h.WriteToken(jsontext.String("usage"))
 	h.WriteToken(jsontext.String(e.Usage))
+	if e.CapacityKbps >= 0 {
+		h.WriteToken(jsontext.String("capacity_kbps"))
+		h.WriteToken(jsontext.Float(e.CapacityKbps))
+		h.WriteToken(jsontext.String("capacity_std_kbps"))
+		h.WriteToken(jsontext.Float(e.CapacityStd))
+	}
 	h.WriteToken(jsontext.EndObject)
 	return h.err
 }
