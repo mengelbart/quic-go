@@ -27,8 +27,9 @@ const (
 	gccMinCwndPackets                 = 4
 	gccCwndRTTs                       = 2
 	gccPacerBurstPackets              = 2
-	gccCapacityTimeout                = 2 * time.Second // forget the capacity estimate without overuse
-	gccMaxMultiplicativeInc           = 0.3             // per second
+	gccRateBucket                     = 40 * time.Millisecond // burst allowance above the target rate
+	gccCapacityTimeout                = 2 * time.Second       // forget the capacity estimate without overuse
+	gccMaxMultiplicativeInc           = 0.3                   // per second
 )
 
 type rateControlState uint8
@@ -73,6 +74,11 @@ type gccSender struct {
 	ackCount       int
 	lossWindowEnd  monotime.Time
 
+	// Token bucket filled at the target rate. It bounds the sustained send rate,
+	// while the pacer at gccPacingFactor spreads short bursts.
+	rateBudget     float64 // bytes, negative when in deficit
+	rateBudgetTime monotime.Time
+
 	largestSent protocol.PacketNumber
 	// Losses of packets sent before the last decrease don't trigger another one.
 	largestSentAtDecrease protocol.PacketNumber
@@ -115,14 +121,41 @@ func (c *gccSender) pacerRate() bandwidth {
 }
 
 func (c *gccSender) TimeUntilSend() monotime.Time {
-	return c.pacer.TimeUntilSend(c.pacerRate())
+	t := c.pacer.TimeUntilSend(c.pacerRate())
+	if c.rateBudget < 0 && !c.rateBudgetTime.IsZero() {
+		bytesPerSec := float64(c.targetRate() / bytesPerSecond)
+		refill := c.rateBudgetTime.Add(time.Duration(-c.rateBudget/bytesPerSec*float64(time.Second)) + time.Microsecond)
+		if refill.After(t) {
+			t = refill
+		}
+	}
+	return t
 }
 
 func (c *gccSender) HasPacingBudget(now monotime.Time) bool {
-	return c.pacer.Budget(now, c.pacerRate()) >= c.maxDatagramSize
+	c.refillRateBudget(now)
+	return c.rateBudget >= 0 && c.pacer.Budget(now, c.pacerRate()) >= c.maxDatagramSize
+}
+
+func (c *gccSender) rateBucketSize() float64 {
+	return max(float64(c.targetRate()/bytesPerSecond)*gccRateBucket.Seconds(), float64(2*c.maxDatagramSize))
+}
+
+func (c *gccSender) refillRateBudget(now monotime.Time) {
+	if c.rateBudgetTime.IsZero() {
+		c.rateBudget = c.rateBucketSize()
+		c.rateBudgetTime = now
+		return
+	}
+	if dt := now.Sub(c.rateBudgetTime); dt > 0 {
+		c.rateBudget = min(c.rateBudget+float64(c.targetRate()/bytesPerSecond)*dt.Seconds(), c.rateBucketSize())
+		c.rateBudgetTime = now
+	}
 }
 
 func (c *gccSender) OnPacketSent(sentTime monotime.Time, pn protocol.PacketNumber, bytes protocol.ByteCount, isRetransmittable bool) {
+	c.refillRateBudget(sentTime)
+	c.rateBudget -= float64(bytes)
 	c.pacer.SentPacket(sentTime, bytes, c.pacerRate())
 	if isRetransmittable {
 		c.largestSent = pn
@@ -245,12 +278,18 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 		base := c.delayRate
 		if acked > 0 {
 			base = acked
-			c.updateCapacity(float64(acked) / 1000)
 		}
-		c.delayRate = min(c.delayRate, bandwidth(gccBeta*float64(base)))
-		c.onDecrease(now)
 		c.state = rcHold
-		c.maybeQlogState(qlogStateDecrease, usage.String())
+		if newRate := bandwidth(gccBeta * float64(base)); newRate < c.delayRate {
+			if acked > 0 {
+				c.updateCapacity(float64(acked) / 1000)
+			}
+			c.delayRate = newRate
+			c.onDecrease(now)
+			c.maybeQlogState(qlogStateDecrease, usage.String())
+		} else {
+			c.maybeQlogState(qlogStateHold, usage.String())
+		}
 	case rcHold:
 		c.maybeQlogState(qlogStateHold, usage.String())
 	}

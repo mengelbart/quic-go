@@ -144,3 +144,25 @@ func TestGCCDetectsModerateOveruseQuickly(t *testing.T) {
 	}, 2*time.Second)
 	require.False(t, c.lastDecrease.IsZero())
 }
+
+func TestGCCBacklogSendRateBoundedByTarget(t *testing.T) {
+	c := NewGCCSender(utils.NewRTTStats(), 1200, nil)
+	target := c.PacingRate()
+	start := monotime.Now()
+	now := start
+	var sent protocol.ByteCount
+	var pn protocol.PacketNumber
+	for now.Sub(start) < time.Second {
+		if c.HasPacingBudget(now) {
+			c.OnPacketSent(now, pn, 1200, true)
+			pn++
+			sent += 1200
+			continue
+		}
+		next := c.TimeUntilSend()
+		require.True(t, next.After(now))
+		now = next
+	}
+	bucket := protocol.ByteCount(float64(target) / 8 * gccRateBucket.Seconds())
+	require.InDelta(t, float64(target)/8, float64(sent-bucket), 2*1200)
+}
