@@ -24,8 +24,6 @@ const (
 	gccCapacityAlpha                  = 0.05
 	gccLossWindowPackets              = 20
 	gccLossHigh                       = 0.10
-	gccLossLow                        = 0.02
-	gccLossIncrease                   = 1.05
 	gccMinCwndPackets                 = 4
 	gccCwndRTTs                       = 2
 	gccPacerBurstPackets              = 2
@@ -63,10 +61,8 @@ type gccSender struct {
 
 	state          rateControlState
 	delayRate      bandwidth
-	lossRate       bandwidth
 	lastUpdate     monotime.Time
 	lastDecrease   monotime.Time
-	increaseStart  monotime.Time // start of the current streak without overuse
 	lastSampleSend monotime.Time
 	lastAckTime    monotime.Time
 	ackedSamples   []ackedBytesSample
@@ -96,7 +92,6 @@ func NewGCCSender(rttStats *utils.RTTStats, initialMaxDatagramSize protocol.Byte
 		maxDatagramSize: initialMaxDatagramSize,
 		state:           rcIncrease,
 		delayRate:       gccInitialRate,
-		lossRate:        gccMaxRate,
 		capacityAvg:     -1,
 		largestSent:     protocol.InvalidPacketNumber,
 		qlogger:         qlogger,
@@ -109,7 +104,7 @@ func NewGCCSender(rttStats *utils.RTTStats, initialMaxDatagramSize protocol.Byte
 }
 
 func (c *gccSender) targetRate() bandwidth {
-	return max(gccMinRate, min(c.delayRate, c.lossRate))
+	return max(gccMinRate, c.delayRate)
 }
 
 func (c *gccSender) pacerRate() bandwidth {
@@ -218,10 +213,10 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 
 	switch c.state {
 	case rcIncrease:
-		if c.increaseStart.IsZero() {
-			c.increaseStart = now
+		streak := now.Sub(c.lastDecrease)
+		if c.lastDecrease.IsZero() {
+			streak = 0
 		}
-		streak := now.Sub(c.increaseStart)
 		if c.capacityAvg >= 0 {
 			if streak > gccCapacityTimeout || (acked > 0 && float64(acked)/1000 > c.capacityAvg+3*c.capacityStd()) {
 				c.capacityAvg = -1
@@ -244,11 +239,9 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 		}
 		c.delayRate = min(c.delayRate, bandwidth(gccBeta*float64(base)))
 		c.lastDecrease = now
-		c.increaseStart = 0
 		c.state = rcHold
 		c.maybeQlogState(qlogStateDecrease, usage.String())
 	case rcHold:
-		c.increaseStart = 0
 		c.maybeQlogState(qlogStateHold, usage.String())
 	}
 	c.delayRate = min(max(c.delayRate, gccMinRate), gccMaxRate)
@@ -291,17 +284,11 @@ func (c *gccSender) maybeUpdateLossRate(now monotime.Time) {
 	if now.Before(c.lossWindowEnd) || c.lossCount+c.ackCount < gccLossWindowPackets {
 		return
 	}
-	loss := float64(c.lossCount) / float64(c.lossCount+c.ackCount)
-	switch {
-	case loss > gccLossHigh:
-		c.lossRate = bandwidth(float64(c.targetRate()) * (1 - 0.5*loss))
-	case loss < gccLossLow:
-		if c.lossRate < gccMaxRate {
-			c.lossRate = bandwidth(float64(c.lossRate) * gccLossIncrease)
-			if c.lossRate > c.delayRate {
-				c.lossRate = gccMaxRate
-			}
-		}
+	if loss := float64(c.lossCount) / float64(c.lossCount+c.ackCount); loss > gccLossHigh {
+		c.delayRate = max(gccMinRate, bandwidth(float64(c.targetRate())*(1-0.5*loss)))
+		c.lastDecrease = now
+		c.state = rcHold
+		c.maybeQlogState(qlogStateDecrease, "loss")
 	}
 	c.lossCount, c.ackCount = 0, 0
 	c.lossWindowEnd = now.Add(max(c.rttStats.SmoothedRTT(), 100*time.Millisecond))

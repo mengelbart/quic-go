@@ -407,6 +407,11 @@ func (h *sentPacketHandler) qlogMetricsUpdated() {
 		h.lastMetrics.BytesInFlight = metricsUpdatedEvent.BytesInFlight
 		updated = true
 	}
+	if rate := h.congestion.PacingRate(); h.congestionControl == congestion.GCC && h.lastMetrics.PacingRate != rate {
+		metricsUpdatedEvent.PacingRate = rate
+		h.lastMetrics.PacingRate = rate
+		updated = true
+	}
 	packetsInFlight := h.hist.NumOutstanding()
 	if h.lastMetrics.PacketsInFlight != packetsInFlight {
 		metricsUpdatedEvent.PacketsInFlight = packetsInFlight
