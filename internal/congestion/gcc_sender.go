@@ -31,8 +31,7 @@ const (
 	gccRateBucketFactor               = 1.15                  // bucket fill rate relative to the target
 	gccStandingQueueMin               = 25 * time.Millisecond
 	gccRecentRTTWindow                = 100 * time.Millisecond
-	gccCapacityTimeout                = 2 * time.Second // forget the capacity estimate without overuse
-	gccMaxMultiplicativeInc           = 0.3             // per second
+	gccMaxMultiplicativeInc           = 0.3 // per second
 )
 
 type rateControlState uint8
@@ -88,6 +87,7 @@ type gccSender struct {
 	rateBudgetTime monotime.Time
 
 	recentRTTs []rttSample
+	rampStart  monotime.Time // start of the multiplicative ramp: last decrease or capacity estimate reset
 
 	largestSent protocol.PacketNumber
 	// Losses of packets sent before the last decrease don't trigger another one.
@@ -307,14 +307,14 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 
 	switch c.state {
 	case rcIncrease:
-		streak := now.Sub(c.lastDecrease)
-		if c.lastDecrease.IsZero() {
-			streak = 0
+		// The capacity estimate is dropped once the acked rate clearly exceeds it.
+		if c.capacityAvg >= 0 && acked > 0 && float64(acked)/1000 > c.capacityAvg+3*c.capacityStd() {
+			c.capacityAvg = -1
+			c.rampStart = now
 		}
-		if c.capacityAvg >= 0 {
-			if streak > gccCapacityTimeout || (acked > 0 && float64(acked)/1000 > c.capacityAvg+3*c.capacityStd()) {
-				c.capacityAvg = -1
-			}
+		var streak time.Duration
+		if !c.rampStart.IsZero() {
+			streak = now.Sub(c.rampStart)
 		}
 		if c.capacityAvg >= 0 {
 			c.delayRate += c.additiveIncrease(dt)
@@ -396,6 +396,7 @@ func (c *gccSender) maybeUpdateLossRate(now monotime.Time) {
 
 func (c *gccSender) onDecrease(now monotime.Time) {
 	c.lastDecrease = now
+	c.rampStart = now
 	c.largestSentAtDecrease = c.largestSent
 	c.lossCount, c.ackCount = 0, 0
 	c.lossWindowEnd = now.Add(max(c.rttStats.SmoothedRTT(), 100*time.Millisecond))

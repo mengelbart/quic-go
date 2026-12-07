@@ -209,3 +209,45 @@ func TestGCCStandingQueue(t *testing.T) {
 	gccDrive(c2, c2.rttStats, start, &pn, 500*time.Millisecond, interval, func(time.Duration) time.Duration { return 60 * time.Millisecond }, time.Second)
 	require.False(t, c2.standingQueue())
 }
+
+// gccDriveLink sends 1200 byte packets at the sender's target rate through a FIFO
+// bottleneck with the given rate and base RTT, and feeds the RTT samples back.
+func gccDriveLink(c *gccSender, rttStats *utils.RTTStats, start monotime.Time, d time.Duration, link func(time.Duration) uint64, baseRTT time.Duration) {
+	var pn protocol.PacketNumber
+	var lastDeparture time.Duration
+	for t := time.Duration(0); t < d; {
+		serialization := time.Duration(1200 * 8 * uint64(time.Second) / link(t))
+		departure := max(t, lastDeparture) + serialization
+		lastDeparture = departure
+		rtt := departure - t + baseRTT
+		sendTime := start.Add(t)
+		c.OnPacketSent(sendTime, pn, 1200, true)
+		rttStats.UpdateRTT(rtt, 0)
+		c.OnRTTSample(sendTime, sendTime.Add(rtt), rtt)
+		c.OnPacketAcked(pn, 1200, 0)
+		pn++
+		t += time.Duration(1200 * 8 * uint64(time.Second) / c.PacingRate())
+	}
+}
+
+func TestGCCKeepsCapacityEstimateWhileLinkLimited(t *testing.T) {
+	rttStats := utils.NewRTTStats()
+	c := NewGCCSender(rttStats, 1200, nil)
+	gccDriveLink(c, rttStats, monotime.Now(), 8*time.Second, func(time.Duration) uint64 { return 1_000_000 }, 40*time.Millisecond)
+	require.False(t, c.lastDecrease.IsZero())
+	require.GreaterOrEqual(t, c.capacityAvg, 0.0)
+	require.InDelta(t, 1000, c.capacityAvg, 150)
+}
+
+func TestGCCLinkStepUp(t *testing.T) {
+	rttStats := utils.NewRTTStats()
+	c := NewGCCSender(rttStats, 1200, nil)
+	link := func(t time.Duration) uint64 {
+		if t < 5*time.Second {
+			return 625_000
+		}
+		return 1_250_000
+	}
+	gccDriveLink(c, rttStats, monotime.Now(), 9*time.Second, link, 40*time.Millisecond)
+	require.Greater(t, c.PacingRate(), uint64(1_000_000))
+}
