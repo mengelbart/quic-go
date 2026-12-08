@@ -12,13 +12,14 @@ import (
 const (
 	Reno = "reno"
 	GCC  = "gcc"
+	Copa = "copa"
 )
 
 // ValidateName returns an error if name is not a known congestion controller.
 // The empty name selects Reno.
 func ValidateName(name string) error {
 	switch name {
-	case "", Reno, GCC:
+	case "", Reno, GCC, Copa:
 		return nil
 	}
 	return fmt.Errorf("unknown congestion controller: %q", name)
@@ -26,16 +27,20 @@ func ValidateName(name string) error {
 
 // QlogName returns the name logged in the qlog recovery_parameters_set event.
 func QlogName(name string) string {
-	if name == GCC {
-		return "gcc"
+	switch name {
+	case GCC, Copa:
+		return name
 	}
 	return "newreno"
 }
 
 // New creates the congestion controller with the given name, falling back to Reno.
 func New(name string, rttStats *utils.RTTStats, initialMaxDatagramSize protocol.ByteCount, qlogger qlogwriter.Recorder) SendAlgorithm {
-	if name == GCC {
+	switch name {
+	case GCC:
 		return NewGCCSender(rttStats, initialMaxDatagramSize, qlogger)
+	case Copa:
+		return NewCopaSender(rttStats, initialMaxDatagramSize, qlogger)
 	}
 	return NewRenoSender(rttStats, initialMaxDatagramSize, qlogger)
 }

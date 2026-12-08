@@ -193,8 +193,9 @@ type Config struct {
 	// Enable QUIC Stream Resets with Partial Delivery.
 	// See https://datatracker.ietf.org/doc/html/draft-ietf-quic-reliable-stream-reset-09.
 	EnableStreamResetPartialDelivery bool
-	// CongestionControl selects the congestion controller: "reno" (default) or
-	// "gcc", a delay-based controller modeled after Google Congestion Control.
+	// CongestionControl selects the congestion controller: "reno" (default),
+	// "gcc", a delay-based controller modeled after Google Congestion Control,
+	// or "copa", a delay-based controller after Copa (NSDI 2018).
 	CongestionControl string
 
 	Tracer func(ctx context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace

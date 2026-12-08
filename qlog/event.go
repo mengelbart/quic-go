@@ -1118,3 +1118,30 @@ func (e GCCDelayDetectorUpdated) Encode(enc *jsontext.Encoder, _ time.Time) erro
 	h.WriteToken(jsontext.EndObject)
 	return h.err
 }
+
+// CopaUpdated logs Copa's state once per RTT.
+type CopaUpdated struct {
+	RTTStanding time.Duration
+	RTTMin      time.Duration
+	Velocity    float64
+	Direction   string
+}
+
+var _ qlogwriter.Event = CopaUpdated{}
+
+func (e CopaUpdated) Name() string { return "copa:updated" }
+
+func (e CopaUpdated) Encode(enc *jsontext.Encoder, _ time.Time) error {
+	h := encoderHelper{enc: enc}
+	h.WriteToken(jsontext.BeginObject)
+	h.WriteToken(jsontext.String("rtt_standing"))
+	h.WriteToken(jsontext.Float(milliseconds(e.RTTStanding)))
+	h.WriteToken(jsontext.String("rtt_min"))
+	h.WriteToken(jsontext.Float(milliseconds(e.RTTMin)))
+	h.WriteToken(jsontext.String("velocity"))
+	h.WriteToken(jsontext.Float(e.Velocity))
+	h.WriteToken(jsontext.String("direction"))
+	h.WriteToken(jsontext.String(e.Direction))
+	h.WriteToken(jsontext.EndObject)
+	return h.err
+}
