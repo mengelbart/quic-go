@@ -88,9 +88,12 @@ func (w *windowedMin) Get(now monotime.Time, window time.Duration) time.Duration
 }
 
 // copaSender implements Copa (Arun and Balakrishnan, NSDI 2018): the window moves
-// towards a target rate of 1/(delta * queueing delay). It switches to competitive
-// mode, where 1/delta follows AIMD, when the queue doesn't nearly empty within
-// copaModeRTTs RTTs.
+// towards a target rate of 1/(delta * queueing delay), with the queueing delay
+// estimated as RTTstanding - RTTmin. Competitive mode, where 1/delta follows AIMD,
+// is entered when the queue doesn't nearly empty within copaModeRTTs RTTs, or when
+// it is much larger than our window. Drain probes, which reduce the window for
+// about an RTT, detect when the competitor left. PacingRate reports a rate slightly
+// below cwnd/srtt, for applications that follow it.
 type copaSender struct {
 	rttStats        *utils.RTTStats
 	pacer           *pacer
@@ -563,7 +566,8 @@ func (c *copaSender) SetMaxDatagramSize(s protocol.ByteCount) {
 	c.pacer.SetMaxDatagramSize(s)
 }
 
-// PacingRate returns cwnd / rttStanding, the rate Copa targets.
+// PacingRate returns copaAppRateFactor * cwnd / min(srtt, 2 * RTTstanding), the
+// rate an application should send at.
 func (c *copaSender) PacingRate() uint64 {
 	rtt := c.rttStats.SmoothedRTT()
 	if standing := c.rttStanding(); standing > 0 {
