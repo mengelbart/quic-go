@@ -21,16 +21,21 @@ const (
 	copaMaxVelocity       = 8
 	copaLossBeta          = 0.85
 	copaAppRateFactor     = 0.9
-	copaDrainInterval     = 3 * time.Second // competitive mode: how often to check whether the queue drains without us
-	copaModeRTTs          = 5               // the queue nearly empties within this many RTTs in default mode
+	copaDrainInterval     = 3 * time.Second // competitive mode: initial interval between drain probes
+	copaMaxDrainInterval  = 12 * time.Second
+	copaMinProbeGap       = 1500 * time.Millisecond // between probes triggered by a high delivery rate
+	copaAloneRate         = 0.8                     // of the capacity: delivery rate that triggers an early probe
+	copaForeignQueue      = 3                       // a queue this many windows (plus copaEmptyPackets) large isn't ours
+	copaForeignRTTs       = 1
+	copaDeliveryAlpha     = 0.25
+	copaCapacityWindow    = 5 * time.Second
+	copaModeRTTs          = 5 // the queue nearly empties within this many RTTs in default mode
 	copaMaxModeWindow     = time.Second
 	copaEmptyPackets      = 4 // in default mode, a queue of this many packets counts as nearly empty
 	copaRateAlpha         = 0.125
 	copaProbeEmptyPackets = 2
-	copaProbeMinDrain     = 0.1
 	copaProbeDrain        = 0.8 // probe window relative to the window without a standing queue
-	copaMaxProbeRTTs      = 6
-	copaMaxInvDeltaSS     = 24 // 1/delta grows additively above this
+	copaMaxInvDeltaSS     = 32  // 1/delta grows additively above this
 	copaInvDeltaBeta      = 0.7
 	copaInvDeltaAI        = 2
 	copaNearlyEmpty       = 0.1 // of the recent RTT range above the min RTT
@@ -107,11 +112,18 @@ type copaSender struct {
 	invDeltaSS     bool // 1/delta doubles per RTT until the first loss in competitive mode
 	// min RTT when competitive mode was entered: the windowed min RTT would expire under a competitor's queue
 	competitiveMinRTT time.Duration
-	// drain probe in competitive mode: the window is reduced until the queue empties or stops shrinking
+	// Drain probe in competitive mode: the window is reduced for about an RTT.
+	// Without a competitor, packets sent after the queueing delay at the probe start see an empty queue.
 	probeStart, lastProbe monotime.Time
+	probeInterval         time.Duration
 	probeSavedCwnd        protocol.ByteCount
-	probeLastStanding     time.Duration
 	probeStartStanding    time.Duration
+	probeMinRTT           time.Duration // of packets sent during the probe
+
+	ackedSinceCheck protocol.ByteCount
+	deliveryRate    float64     // EWMA of the acked rate per RTT, bytes/s
+	capacityMax     windowedMin // max of deliveryRate in default mode, bytes/s as a Duration
+	foreignCount    int         // consecutive RTTs with a queue larger than our window can explain
 
 	velocity     float64
 	direction    copaDirection
@@ -141,6 +153,7 @@ func NewCopaSender(rttStats *utils.RTTStats, initialMaxDatagramSize protocol.Byt
 		velocity:              1,
 		invDelta:              copaDefaultInvDelta,
 		recentMax:             windowedMin{max: true},
+		capacityMax:           windowedMin{max: true},
 		largestSent:           protocol.InvalidPacketNumber,
 		largestSentAtDecrease: protocol.InvalidPacketNumber,
 		qlogger:               qlogger,
@@ -201,12 +214,15 @@ func (c *copaSender) GetCongestionWindow() protocol.ByteCount { return c.cwnd }
 
 func (c *copaSender) MaybeExitSlowStart() {}
 
-func (c *copaSender) OnRTTSample(_, ackTime monotime.Time, rtt time.Duration) {
+func (c *copaSender) OnRTTSample(sendTime, ackTime monotime.Time, rtt time.Duration) {
 	c.lastAckTime = ackTime
 	c.minRTT.Add(ackTime, rtt)
 	c.standingRTT.Add(ackTime, rtt)
 	c.recentMin.Add(ackTime, rtt)
 	c.recentMax.Add(ackTime, rtt)
+	if !c.probeStart.IsZero() {
+		c.updateDrainProbe(sendTime, ackTime, rtt)
+	}
 	c.maybeUpdateVelocity(ackTime)
 }
 
@@ -222,6 +238,7 @@ func (c *copaSender) targetExceeded() bool {
 }
 
 func (c *copaSender) OnPacketAcked(_ protocol.PacketNumber, ackedBytes, priorInFlight protocol.ByteCount) {
+	c.ackedSinceCheck += ackedBytes
 	if c.lastAckTime.IsZero() || !c.probeStart.IsZero() {
 		return
 	}
@@ -282,9 +299,10 @@ func (c *copaSender) maybeUpdateVelocity(now monotime.Time) {
 		c.velocity = 1
 	}
 	c.direction = dir
+	dt := now.Sub(c.lastCheck)
 	c.lastCheck = now
 	c.cwndAtCheck = c.cwnd
-	c.updateMode(now)
+	c.updateMode(now, dt)
 	if c.qlogger != nil {
 		c.qlogger.RecordEvent(qlog.CopaUpdated{
 			RTTStanding: c.rttStanding(),
@@ -297,10 +315,22 @@ func (c *copaSender) maybeUpdateVelocity(now monotime.Time) {
 }
 
 // updateMode runs once per RTT. Competitive mode is entered when the queue didn't
-// nearly empty within the last copaModeRTTs RTTs, and left when it did. In
-// competitive mode, 1/delta doubles per RTT until the first loss, then grows by 1
-// per RTT and halves on loss.
-func (c *copaSender) updateMode(now monotime.Time) {
+// nearly empty within the last copaModeRTTs RTTs, or when the queue is much larger
+// than our window. In competitive mode, 1/delta doubles per RTT until the first
+// loss, then grows additively and shrinks on loss. Drain probes check whether the
+// competitor left.
+func (c *copaSender) updateMode(now monotime.Time, dt time.Duration) {
+	if dt > 0 {
+		sample := float64(c.ackedSinceCheck) / dt.Seconds()
+		c.ackedSinceCheck = 0
+		if c.deliveryRate == 0 {
+			c.deliveryRate = sample
+		}
+		c.deliveryRate += copaDeliveryAlpha * (sample - c.deliveryRate)
+		if !c.competitive && !c.slowStart {
+			c.capacityMax.Add(now, time.Duration(c.deliveryRate))
+		}
+	}
 	if c.competitive {
 		switch {
 		case c.lossSinceCheck:
@@ -321,31 +351,38 @@ func (c *copaSender) updateMode(now monotime.Time) {
 		}
 		c.avgRate += copaRateAlpha * (r - c.avgRate)
 	}
-	window := min(copaModeRTTs*srtt, copaMaxModeWindow)
 	if c.modeSince.IsZero() {
 		c.modeSince = now
 	}
-	if !c.probeStart.IsZero() {
-		c.updateDrainProbe(now, srtt)
+	if c.slowStart || !c.probeStart.IsZero() {
 		return
 	}
-	if c.slowStart || now.Sub(c.modeSince) < window {
+	if !c.competitive {
+		if c.foreignQueue() {
+			c.foreignCount++
+		} else {
+			c.foreignCount = 0
+		}
+		if c.foreignCount >= copaForeignRTTs {
+			c.enterCompetitiveMode(now, "foreign_queue")
+			return
+		}
+	}
+	window := min(copaModeRTTs*srtt, copaMaxModeWindow)
+	if now.Sub(c.modeSince) < window {
 		return
 	}
-	lastProbe := c.modeSince
-	if !c.lastProbe.IsZero() && c.lastProbe.After(lastProbe) {
-		lastProbe = c.lastProbe
-	}
-	if c.competitive && now.Sub(lastProbe) >= copaDrainInterval {
-		c.probeStart = now
-		c.probeSavedCwnd = c.cwnd
-		c.probeLastStanding = c.rttStanding()
-		c.probeStartStanding = c.probeLastStanding
-		// without a competitor, this window drains the queue
-		drain := copaProbeDrain * c.rttMin().Seconds() / c.probeLastStanding.Seconds()
-		c.cwnd = max(protocol.ByteCount(drain*float64(c.cwnd)), copaMinCwndPkts*c.maxDatagramSize)
-		c.maybeQlogState(qlogStateDrainProbe, "probe_start")
-		return
+	if c.competitive {
+		lastProbe := c.modeSince
+		if !c.lastProbe.IsZero() && c.lastProbe.After(lastProbe) {
+			lastProbe = c.lastProbe
+		}
+		since := now.Sub(lastProbe)
+		early := since >= max(copaMinProbeGap, c.probeInterval/2) && c.capacityEstimate() > 0 && c.deliveryRate >= copaAloneRate*c.capacityEstimate()
+		if since >= c.probeInterval || early {
+			c.startDrainProbe(now, early)
+			return
+		}
 	}
 	var floor time.Duration
 	if !c.competitive {
@@ -354,44 +391,96 @@ func (c *copaSender) updateMode(now monotime.Time) {
 	nearlyEmpty := c.nearlyEmpty(now, window, floor)
 	switch {
 	case !nearlyEmpty && !c.competitive:
-		c.competitiveMinRTT = c.rttMin()
-		c.competitive = true
-		c.invDeltaSS = true
-		c.modeSince = now
-		c.maybeQlogState(qlogStateCompete, "queue_not_empty")
+		c.enterCompetitiveMode(now, "queue_not_empty")
 	case nearlyEmpty && c.competitive:
 		c.enterDefaultMode(now, "queue_empty")
 	}
 }
 
-// updateDrainProbe runs once per RTT during a drain probe. The probe ends in
-// default mode once the queue nearly empties, and is aborted once the standing
-// RTT falls by less than copaProbeMinDrain per RTT, or after copaMaxProbeRTTs.
-func (c *copaSender) updateDrainProbe(now monotime.Time, srtt time.Duration) {
-	age := now.Sub(c.probeStart)
-	standing := c.rttStanding()
-	floor := time.Duration(copaProbeEmptyPackets * float64(c.maxDatagramSize) / c.avgRate * float64(time.Second))
-	if age >= srtt && c.nearlyEmpty(now, age, floor) {
-		c.probeStart = 0
-		c.lastProbe = now
+// capacityEstimate returns the maximum delivery rate in default mode over the last
+// copaCapacityWindow, in bytes/s, or 0 if unknown. It doesn't expire in competitive mode.
+func (c *copaSender) capacityEstimate() float64 {
+	if len(c.capacityMax.samples) == 0 {
+		return 0
+	}
+	if c.competitive {
+		return float64(c.capacityMax.samples[0].rtt)
+	}
+	return float64(c.capacityMax.Get(c.lastAckTime, copaCapacityWindow))
+}
+
+// foreignQueue reports whether the queue, estimated from the queueing delay and
+// the capacity, is much larger than our window.
+func (c *copaSender) foreignQueue() bool {
+	if c.capacityEstimate() == 0 {
+		return false
+	}
+	dq := c.rttStanding() - c.rttMin()
+	queue := dq.Seconds() * c.capacityEstimate()
+	return queue > float64(copaForeignQueue*c.cwnd+copaEmptyPackets*c.maxDatagramSize)
+}
+
+func (c *copaSender) enterCompetitiveMode(now monotime.Time, trigger string) {
+	c.competitiveMinRTT = c.rttMin()
+	c.competitive = true
+	c.invDeltaSS = true
+	// a fair share of the queue is half of it
+	if capacity := c.capacityEstimate(); capacity > 0 {
+		queuePkts := (c.rttStanding() - c.rttMin()).Seconds() * capacity / float64(c.maxDatagramSize)
+		c.invDelta = min(max(queuePkts/2, copaDefaultInvDelta), copaMaxInvDeltaSS)
+	}
+	c.modeSince = now
+	c.probeInterval = copaDrainInterval
+	c.foreignCount = 0
+	c.maybeQlogState(qlogStateCompete, trigger)
+}
+
+func (c *copaSender) startDrainProbe(now monotime.Time, early bool) {
+	c.probeStart = now
+	c.probeSavedCwnd = c.cwnd
+	c.probeStartStanding = c.rttStanding()
+	c.probeMinRTT = 0
+	// without a competitor, this window drains the queue
+	drain := copaProbeDrain * c.rttMin().Seconds() / c.probeStartStanding.Seconds()
+	c.cwnd = max(protocol.ByteCount(drain*float64(c.cwnd)), copaMinCwndPkts*c.maxDatagramSize)
+	if early {
+		c.maybeQlogState(qlogStateDrainProbe, "probe_start_delivery_rate")
+	} else {
+		c.maybeQlogState(qlogStateDrainProbe, "probe_start")
+	}
+}
+
+// updateDrainProbe runs for every RTT sample during a drain probe. The first packet
+// sent at least the probe start's queueing delay after the probe start decides:
+// if the queue was nearly empty, the competitor left.
+func (c *copaSender) updateDrainProbe(sendTime, now monotime.Time, rtt time.Duration) {
+	if sendTime.Before(c.probeStart) {
+		return
+	}
+	if c.probeMinRTT == 0 || rtt < c.probeMinRTT {
+		c.probeMinRTT = rtt
+	}
+	minRTT := c.rttMin()
+	dq := c.probeStartStanding - minRTT
+	if sendTime.Sub(c.probeStart) < dq {
+		return
+	}
+	rate := c.capacityEstimate()
+	if rate == 0 {
+		rate = c.avgRate
+	}
+	threshold := max(time.Duration(copaNearlyEmpty*float64(dq)), time.Duration(copaProbeEmptyPackets*float64(c.maxDatagramSize)/rate*float64(time.Second)))
+	c.probeStart = 0
+	c.lastProbe = now
+	if c.probeMinRTT-minRTT <= threshold {
 		c.enterDefaultMode(now, "drain_probe")
 		// the probe window already has no standing queue
-		c.cwnd = max(c.cwnd, protocol.ByteCount(float64(c.probeSavedCwnd)*c.rttMin().Seconds()/c.probeStartStanding.Seconds()))
+		c.cwnd = max(c.cwnd, protocol.ByteCount(rate*minRTT.Seconds()))
 		return
 	}
-	notFalling := age >= 2*srtt && float64(standing) > (1-copaProbeMinDrain)*float64(c.probeLastStanding)
-	if notFalling || age >= copaMaxProbeRTTs*srtt {
-		c.probeStart = 0
-		c.lastProbe = now
-		c.cwnd = max(c.cwnd, c.probeSavedCwnd)
-		if notFalling {
-			c.maybeQlogState(qlogStateCompete, "probe_queue_not_falling")
-		} else {
-			c.maybeQlogState(qlogStateCompete, "probe_timeout")
-		}
-		return
-	}
-	c.probeLastStanding = standing
+	c.cwnd = max(c.cwnd, c.probeSavedCwnd)
+	c.probeInterval = min(2*c.probeInterval, copaMaxDrainInterval)
+	c.maybeQlogState(qlogStateCompete, "probe_failed")
 }
 
 // enterDefaultMode resets delta and shrinks the window by the standing queue.
@@ -399,6 +488,7 @@ func (c *copaSender) enterDefaultMode(now monotime.Time, trigger string) {
 	c.competitive = false
 	c.invDelta = copaDefaultInvDelta
 	c.modeSince = now
+	c.foreignCount = 0
 	if standing := c.rttStanding(); standing > 0 {
 		c.cwnd = max(protocol.ByteCount(float64(c.cwnd)*c.rttMin().Seconds()/standing.Seconds()), copaMinCwndPkts*c.maxDatagramSize)
 	}
@@ -461,6 +551,9 @@ func (c *copaSender) SetMaxDatagramSize(s protocol.ByteCount) {
 // PacingRate returns cwnd / rttStanding, the rate Copa targets.
 func (c *copaSender) PacingRate() uint64 {
 	rtt := c.rttStats.SmoothedRTT()
+	if standing := c.rttStanding(); standing > 0 {
+		rtt = min(rtt, 2*standing)
+	}
 	if rtt == 0 {
 		rtt = utils.DefaultInitialRTT
 	}
