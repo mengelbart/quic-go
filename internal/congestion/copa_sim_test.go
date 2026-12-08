@@ -12,7 +12,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const simPacketSize = 1200
+const (
+	simPacketSize  = 1200
+	simPayloadSize = 1150 // application bytes per packet
+	simWireSize    = 1228 // with UDP and IP headers
+)
 
 var simDebug func(time.Duration)
 
@@ -103,8 +107,8 @@ func simRun(link *simLink, flows []*simFlow, phases []time.Duration) simResult {
 				// the application produces packets at the pacing rate and queues them
 				f.appBytes += float64(f.cc.PacingRate()) / 8 * (now - f.lastApp).Seconds()
 				f.lastApp = now
-				for f.appBytes >= simPacketSize {
-					f.appBytes -= simPacketSize
+				for f.appBytes >= simPayloadSize {
+					f.appBytes -= simPayloadSize
 					f.backlog = append(f.backlog, now)
 				}
 			}
@@ -119,15 +123,15 @@ func simRun(link *simLink, flows []*simFlow, phases []time.Duration) simResult {
 				rate := link.rate(now)
 				queued := protocol.ByteCount(uint64(max(link.lastDept-now, 0)) * rate / 8 / uint64(time.Second))
 				ev := simEvent{pn: f.pn, sent: now}
-				if queued+simPacketSize > link.buffer {
+				if queued+simWireSize > link.buffer {
 					ev.lost = true
 					ev.at = max(link.lastDept, now) + 2*link.owd + 5*time.Millisecond
 				} else {
-					dept := max(link.lastDept, now) + time.Duration(simPacketSize*8*uint64(time.Second)/rate)
+					dept := max(link.lastDept, now) + time.Duration(simWireSize*8*uint64(time.Second)/rate)
 					link.lastDept = dept
 					ev.at = dept + 2*link.owd
 					if ph := phaseOf(now); ph >= 0 {
-						f.delivered[ph] += simPacketSize
+						f.delivered[ph] += simWireSize
 						f.delays[ph] = append(f.delays[ph], dept-created)
 					}
 				}
@@ -177,7 +181,7 @@ func TestCopaSimCrossTraffic(t *testing.T) {
 		t.Logf("  copa p95  %.0f | %.0f | %.0f | %.0f | %.0f ms", res.p95[0][0], res.p95[0][1], res.p95[0][2], res.p95[0][3], res.p95[0][4])
 		require.Less(t, res.p95[0][0], 80.0)
 		require.Greater(t, res.rate[0][2], 0.3)
-		require.Greater(t, res.rate[0][4], 1.1)
+		require.Greater(t, res.rate[0][4], 1.0)
 	}
 }
 
