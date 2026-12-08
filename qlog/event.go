@@ -1125,6 +1125,7 @@ type CopaUpdated struct {
 	RTTMin      time.Duration
 	Velocity    float64
 	Direction   string
+	InvDelta    float64
 }
 
 var _ qlogwriter.Event = CopaUpdated{}
@@ -1142,6 +1143,8 @@ func (e CopaUpdated) Encode(enc *jsontext.Encoder, _ time.Time) error {
 	h.WriteToken(jsontext.Float(e.Velocity))
 	h.WriteToken(jsontext.String("direction"))
 	h.WriteToken(jsontext.String(e.Direction))
+	h.WriteToken(jsontext.String("inv_delta"))
+	h.WriteToken(jsontext.Float(e.InvDelta))
 	h.WriteToken(jsontext.EndObject)
 	return h.err
 }

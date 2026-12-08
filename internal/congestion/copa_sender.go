@@ -11,20 +11,31 @@ import (
 )
 
 const (
-	copaDelta             = 0.5
+	copaDefaultInvDelta   = 2 // 1/delta in default mode
 	copaInitialCwndPkts   = 5
 	copaMinCwndPkts       = 2
 	copaPacingFactor      = 2
 	copaPacerBurstPackets = 2
 	copaMinRTTWindow      = 10 * time.Second
 	copaVelocityRTTs      = 3 // same direction for this many RTTs before the velocity doubles
-	copaMaxVelocity       = 64
+	copaMaxVelocity       = 8
 	copaLossBeta          = 0.85
+	copaAppRateFactor     = 1.0
+	copaDrainInterval     = 3 * time.Second // competitive mode: how often to check whether the queue drains without us
+	copaModeRTTs          = 5               // the queue nearly empties within this many RTTs in default mode
+	copaMaxModeWindow     = time.Second
+	copaEmptyPackets      = 4 // in default mode, a queue of this many packets counts as nearly empty
+	copaRateAlpha         = 0.125
+	copaMaxInvDeltaSS     = 1000 // 1/delta grows additively above this
+	copaInvDeltaBeta      = 0.7
+	copaInvDeltaAI        = 2
+	copaNearlyEmpty       = 0.1 // of the recent RTT range above the min RTT
 )
 
 const (
 	qlogStateSlowStart qlog.CongestionState = "slow_start"
 	qlogStateCopa      qlog.CongestionState = "default"
+	qlogStateCompete   qlog.CongestionState = "competitive"
 )
 
 type copaDirection int8
@@ -35,13 +46,14 @@ const (
 	copaDown
 )
 
-// windowedMin keeps the minimum of samples within a time window.
+// windowedMin keeps the minimum (or maximum) of samples within a time window.
 type windowedMin struct {
-	samples []rttSample // increasing in time and rtt
+	max     bool
+	samples []rttSample // increasing in time, monotonic in rtt
 }
 
 func (w *windowedMin) Add(now monotime.Time, rtt time.Duration) {
-	for len(w.samples) > 0 && w.samples[len(w.samples)-1].rtt >= rtt {
+	for len(w.samples) > 0 && (w.samples[len(w.samples)-1].rtt >= rtt) != w.max && w.samples[len(w.samples)-1].rtt != rtt {
 		w.samples = w.samples[:len(w.samples)-1]
 	}
 	w.samples = append(w.samples, rttSample{t: now, rtt: rtt})
@@ -63,8 +75,10 @@ func (w *windowedMin) Get(now monotime.Time, window time.Duration) time.Duration
 	return w.samples[0].rtt
 }
 
-// copaSender implements Copa's default mode (Arun and Balakrishnan, NSDI 2018):
-// the window moves towards a target rate of 1/(delta * queueing delay).
+// copaSender implements Copa (Arun and Balakrishnan, NSDI 2018): the window moves
+// towards a target rate of 1/(delta * queueing delay). It switches to competitive
+// mode, where 1/delta follows AIMD, when the queue doesn't nearly empty within
+// copaModeRTTs RTTs.
 type copaSender struct {
 	rttStats        *utils.RTTStats
 	pacer           *pacer
@@ -75,7 +89,19 @@ type copaSender struct {
 
 	minRTT      windowedMin
 	standingRTT windowedMin
+	recentMin   windowedMin
+	recentMax   windowedMin
+	avgRate     float64 // EWMA of cwnd/srtt in bytes/s, updated once per RTT
 	lastAckTime monotime.Time
+
+	invDelta       float64
+	competitive    bool
+	modeSince      monotime.Time
+	lossSinceCheck bool
+	invDeltaSS     bool // 1/delta doubles per RTT until the first loss in competitive mode
+	// drain probe in competitive mode: the window is halved for two RTTs
+	probeStart, lastProbe monotime.Time
+	probeSavedCwnd        protocol.ByteCount
 
 	velocity     float64
 	direction    copaDirection
@@ -103,6 +129,8 @@ func NewCopaSender(rttStats *utils.RTTStats, initialMaxDatagramSize protocol.Byt
 		cwnd:                  copaInitialCwndPkts * initialMaxDatagramSize,
 		slowStart:             true,
 		velocity:              1,
+		invDelta:              copaDefaultInvDelta,
+		recentMax:             windowedMin{max: true},
 		largestSent:           protocol.InvalidPacketNumber,
 		largestSentAtDecrease: protocol.InvalidPacketNumber,
 		qlogger:               qlogger,
@@ -163,6 +191,8 @@ func (c *copaSender) OnRTTSample(_, ackTime monotime.Time, rtt time.Duration) {
 	c.lastAckTime = ackTime
 	c.minRTT.Add(ackTime, rtt)
 	c.standingRTT.Add(ackTime, rtt)
+	c.recentMin.Add(ackTime, rtt)
+	c.recentMax.Add(ackTime, rtt)
 	c.maybeUpdateVelocity(ackTime)
 }
 
@@ -174,11 +204,11 @@ func (c *copaSender) targetExceeded() bool {
 		return false
 	}
 	pkts := float64(c.cwnd) / float64(c.maxDatagramSize)
-	return pkts*copaDelta*dq.Seconds() > standing.Seconds()
+	return pkts*dq.Seconds() > c.invDelta*standing.Seconds()
 }
 
 func (c *copaSender) OnPacketAcked(_ protocol.PacketNumber, ackedBytes, priorInFlight protocol.ByteCount) {
-	if c.lastAckTime.IsZero() {
+	if c.lastAckTime.IsZero() || !c.probeStart.IsZero() {
 		return
 	}
 	exceeded := c.targetExceeded()
@@ -191,15 +221,22 @@ func (c *copaSender) OnPacketAcked(_ protocol.PacketNumber, ackedBytes, priorInF
 			}
 			return
 		}
-		c.slowStart = false
+		c.exitSlowStart(c.lastAckTime)
 		c.maybeQlogState(qlogStateCopa, "target_exceeded")
 	}
-	step := c.velocity * float64(ackedBytes) * float64(c.maxDatagramSize) / (copaDelta * float64(c.cwnd))
+	step := c.velocity * c.invDelta * float64(ackedBytes) * float64(c.maxDatagramSize) / float64(c.cwnd)
 	if exceeded {
 		c.cwnd = max(c.cwnd-protocol.ByteCount(step), copaMinCwndPkts*c.maxDatagramSize)
 	} else if cwndLimited {
 		c.cwnd += protocol.ByteCount(step)
 	}
+}
+
+// exitSlowStart halves the window: the rate exceeded the target already an RTT ago.
+func (c *copaSender) exitSlowStart(now monotime.Time) {
+	c.slowStart = false
+	c.cwnd = max(c.cwnd/2, copaMinCwndPkts*c.maxDatagramSize)
+	c.modeSince = now
 }
 
 // maybeUpdateVelocity compares the window to the one an RTT ago: the velocity
@@ -233,14 +270,106 @@ func (c *copaSender) maybeUpdateVelocity(now monotime.Time) {
 	c.direction = dir
 	c.lastCheck = now
 	c.cwndAtCheck = c.cwnd
+	c.updateMode(now)
 	if c.qlogger != nil {
 		c.qlogger.RecordEvent(qlog.CopaUpdated{
 			RTTStanding: c.rttStanding(),
 			RTTMin:      c.rttMin(),
 			Velocity:    c.velocity,
 			Direction:   c.direction.String(),
+			InvDelta:    c.invDelta,
 		})
 	}
+}
+
+// updateMode runs once per RTT. Competitive mode is entered when the queue didn't
+// nearly empty within the last copaModeRTTs RTTs, and left when it did. In
+// competitive mode, 1/delta doubles per RTT until the first loss, then grows by 1
+// per RTT and halves on loss.
+func (c *copaSender) updateMode(now monotime.Time) {
+	if c.competitive {
+		switch {
+		case c.lossSinceCheck:
+			c.invDelta = max(c.invDelta*copaInvDeltaBeta, copaDefaultInvDelta)
+			c.invDeltaSS = false
+		case c.invDeltaSS && c.invDelta < copaMaxInvDeltaSS:
+			c.invDelta = min(2*c.invDelta, copaMaxInvDeltaSS)
+		default:
+			c.invDelta += copaInvDeltaAI
+		}
+	}
+	c.lossSinceCheck = false
+	srtt := c.rttStats.SmoothedRTT()
+	if srtt > 0 {
+		r := float64(c.cwnd) / srtt.Seconds()
+		if c.avgRate == 0 {
+			c.avgRate = r
+		}
+		c.avgRate += copaRateAlpha * (r - c.avgRate)
+	}
+	window := min(copaModeRTTs*srtt, copaMaxModeWindow)
+	if c.modeSince.IsZero() {
+		c.modeSince = now
+	}
+	if !c.probeStart.IsZero() {
+		if now.Sub(c.probeStart) < 2*srtt {
+			return
+		}
+		c.probeStart = 0
+		c.lastProbe = now
+		if c.nearlyEmpty(now, srtt, 0) {
+			c.enterDefaultMode(now, "drain_probe")
+		} else {
+			c.cwnd = max(c.cwnd, c.probeSavedCwnd)
+		}
+		return
+	}
+	if c.slowStart || now.Sub(c.modeSince) < window {
+		return
+	}
+	if c.competitive && now.Sub(max(c.modeSince, c.lastProbe)) >= copaDrainInterval {
+		c.probeStart = now
+		c.probeSavedCwnd = c.cwnd
+		c.cwnd = max(c.cwnd/2, copaMinCwndPkts*c.maxDatagramSize)
+		return
+	}
+	var floor time.Duration
+	if !c.competitive {
+		floor = time.Duration(copaEmptyPackets * float64(c.maxDatagramSize) / c.avgRate * float64(time.Second))
+	}
+	nearlyEmpty := c.nearlyEmpty(now, window, floor)
+	switch {
+	case !nearlyEmpty && !c.competitive:
+		c.competitive = true
+		c.invDeltaSS = true
+		c.modeSince = now
+		c.maybeQlogState(qlogStateCompete, "queue_not_empty")
+	case nearlyEmpty && c.competitive:
+		c.enterDefaultMode(now, "queue_empty")
+	}
+}
+
+// enterDefaultMode resets delta and shrinks the window by the standing queue.
+func (c *copaSender) enterDefaultMode(now monotime.Time, trigger string) {
+	c.competitive = false
+	c.invDelta = copaDefaultInvDelta
+	c.modeSince = now
+	if standing := c.rttStanding(); standing > 0 {
+		c.cwnd = max(protocol.ByteCount(float64(c.cwnd)*c.rttMin().Seconds()/standing.Seconds()), copaMinCwndPkts*c.maxDatagramSize)
+	}
+	c.velocity = 1
+	c.sameDirCount = 0
+	c.maybeQlogState(qlogStateCopa, trigger)
+}
+
+// nearlyEmpty reports whether the minimum RTT within window was within
+// copaNearlyEmpty of the RTT range of that window, or floor, above the min RTT.
+func (c *copaSender) nearlyEmpty(now monotime.Time, window, floor time.Duration) bool {
+	minRTT := c.rttMin()
+	recentMin := c.recentMin.Get(now, window)
+	recentMax := c.recentMax.Get(now, window)
+	threshold := max(time.Duration(copaNearlyEmpty*float64(recentMax-minRTT)), floor)
+	return recentMin-minRTT <= threshold
 }
 
 func (d copaDirection) String() string {
@@ -253,17 +382,21 @@ func (d copaDirection) String() string {
 	return "none"
 }
 
-// OnCongestionEvent reduces the window once per RTT of losses.
+// OnCongestionEvent reacts once per window of losses: it reduces the window in
+// default mode, and 1/delta in competitive mode.
 func (c *copaSender) OnCongestionEvent(pn protocol.PacketNumber) {
 	if c.largestSentAtDecrease != protocol.InvalidPacketNumber && pn <= c.largestSentAtDecrease {
 		return
 	}
 	c.largestSentAtDecrease = c.largestSent
-	c.cwnd = max(protocol.ByteCount(copaLossBeta*float64(c.cwnd)), copaMinCwndPkts*c.maxDatagramSize)
+	c.lossSinceCheck = true
+	if !c.competitive {
+		c.cwnd = max(protocol.ByteCount(copaLossBeta*float64(c.cwnd)), copaMinCwndPkts*c.maxDatagramSize)
+	}
 	c.velocity = 1
 	c.sameDirCount = 0
 	if c.slowStart {
-		c.slowStart = false
+		c.exitSlowStart(c.lastAckTime)
 		c.maybeQlogState(qlogStateCopa, "loss")
 	}
 }
@@ -279,7 +412,13 @@ func (c *copaSender) SetMaxDatagramSize(s protocol.ByteCount) {
 }
 
 // PacingRate returns cwnd / rttStanding, the rate Copa targets.
-func (c *copaSender) PacingRate() uint64 { return uint64(c.rate() / bitsPerSecond) }
+func (c *copaSender) PacingRate() uint64 {
+	rtt := c.rttStats.SmoothedRTT()
+	if rtt == 0 {
+		rtt = utils.DefaultInitialRTT
+	}
+	return uint64(copaAppRateFactor * float64(bandwidthFromDelta(c.cwnd, rtt)/bitsPerSecond))
+}
 
 func (c *copaSender) maybeQlogState(s qlog.CongestionState, trigger string) {
 	if c.qlogger == nil || s == c.lastState {

@@ -16,7 +16,12 @@ import (
 
 // TestGCCBulkTransfer checks that a backlogged sender using gcc fills a 1.25 Mbit/s link
 // without building a large queue.
-func TestGCCBulkTransfer(t *testing.T) {
+func TestGCCBulkTransfer(t *testing.T) { testDelayBasedBulkTransfer(t, "gcc") }
+
+// TestCopaBulkTransfer is TestGCCBulkTransfer for copa.
+func TestCopaBulkTransfer(t *testing.T) { testDelayBasedBulkTransfer(t, "copa") }
+
+func testDelayBasedBulkTransfer(t *testing.T, cc string) {
 	synctest.Test(t, func(t *testing.T) {
 		n := &simnet.Simnet{Router: &simnet.PerfectRouter{}}
 		defer n.Close()
@@ -29,7 +34,7 @@ func TestGCCBulkTransfer(t *testing.T) {
 		ln, err := quic.Listen(serverConn, getTLSConfig(), getQuicConfig(nil))
 		require.NoError(t, err)
 		defer ln.Close()
-		conn, err := quic.Dial(context.Background(), clientConn, ln.Addr(), getTLSClientConfig(), getQuicConfig(&quic.Config{CongestionControl: "gcc"}))
+		conn, err := quic.Dial(context.Background(), clientConn, ln.Addr(), getTLSClientConfig(), getQuicConfig(&quic.Config{CongestionControl: cc}))
 		require.NoError(t, err)
 		defer conn.CloseWithError(0, "")
 		sconn, err := ln.Accept(context.Background())
