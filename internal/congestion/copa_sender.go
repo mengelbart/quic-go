@@ -30,7 +30,7 @@ const (
 	copaProbeMinDrain     = 0.1
 	copaProbeDrain        = 0.8 // probe window relative to the window without a standing queue
 	copaMaxProbeRTTs      = 6
-	copaMaxInvDeltaSS     = 1000 // 1/delta grows additively above this
+	copaMaxInvDeltaSS     = 24 // 1/delta grows additively above this
 	copaInvDeltaBeta      = 0.7
 	copaInvDeltaAI        = 2
 	copaNearlyEmpty       = 0.1 // of the recent RTT range above the min RTT
@@ -40,6 +40,8 @@ const (
 	qlogStateSlowStart qlog.CongestionState = "slow_start"
 	qlogStateCopa      qlog.CongestionState = "default"
 	qlogStateCompete   qlog.CongestionState = "competitive"
+	// competitive mode with the window reduced to check whether the queue drains
+	qlogStateDrainProbe qlog.CongestionState = "drain_probe"
 )
 
 type copaDirection int8
@@ -330,7 +332,11 @@ func (c *copaSender) updateMode(now monotime.Time) {
 	if c.slowStart || now.Sub(c.modeSince) < window {
 		return
 	}
-	if c.competitive && now.Sub(max(c.modeSince, c.lastProbe)) >= copaDrainInterval {
+	lastProbe := c.modeSince
+	if !c.lastProbe.IsZero() && c.lastProbe.After(lastProbe) {
+		lastProbe = c.lastProbe
+	}
+	if c.competitive && now.Sub(lastProbe) >= copaDrainInterval {
 		c.probeStart = now
 		c.probeSavedCwnd = c.cwnd
 		c.probeLastStanding = c.rttStanding()
@@ -338,6 +344,7 @@ func (c *copaSender) updateMode(now monotime.Time) {
 		// without a competitor, this window drains the queue
 		drain := copaProbeDrain * c.rttMin().Seconds() / c.probeLastStanding.Seconds()
 		c.cwnd = max(protocol.ByteCount(drain*float64(c.cwnd)), copaMinCwndPkts*c.maxDatagramSize)
+		c.maybeQlogState(qlogStateDrainProbe, "probe_start")
 		return
 	}
 	var floor time.Duration
@@ -377,6 +384,11 @@ func (c *copaSender) updateDrainProbe(now monotime.Time, srtt time.Duration) {
 		c.probeStart = 0
 		c.lastProbe = now
 		c.cwnd = max(c.cwnd, c.probeSavedCwnd)
+		if notFalling {
+			c.maybeQlogState(qlogStateCompete, "probe_queue_not_falling")
+		} else {
+			c.maybeQlogState(qlogStateCompete, "probe_timeout")
+		}
 		return
 	}
 	c.probeLastStanding = standing

@@ -60,7 +60,8 @@ type simResult struct {
 
 // simRun runs the flows over a shared drop-tail FIFO. phases are the phase boundaries.
 func simRun(link *simLink, flows []*simFlow, phases []time.Duration) simResult {
-	start := monotime.Now()
+	// negative times, as with synctest
+	start := monotime.Now().Add(-time.Hour)
 	end := phases[len(phases)-1]
 	phaseOf := func(t time.Duration) int {
 		for i := 1; i < len(phases); i++ {
