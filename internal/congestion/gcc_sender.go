@@ -31,15 +31,19 @@ const (
 	gccRateBucketFactor               = 1.15                  // bucket fill rate relative to the target
 	gccStandingQueueMin               = 25 * time.Millisecond
 	gccRampSkipOnReset                = 1500 * time.Millisecond
-	gccRampSkipOnProbe                = time.Second
+	gccRampSkipOnProbe                = 2 * time.Second
 	gccBacklogTimeout                 = 100 * time.Millisecond
 	gccBandApproach                   = 500 * time.Millisecond // time constant for refilling up to a known capacity
-	gccBandProbe                      = time.Second            // probe for more capacity after this long near the estimate without congestion
-	gccMaxBandProbe                   = 8 * time.Second
-	gccEmptyQueue                     = 10 * time.Millisecond // network queue considered empty below this
-	gccBacklogDrainFactor             = 0.95                  // of the capacity estimate
+	gccBandProbe                      = 500 * time.Millisecond // probe for more capacity after this long near the estimate without congestion
+	gccEmptyQueue                     = 10 * time.Millisecond  // network queue considered empty below this
+	gccBacklogDrainFactor             = 0.95                   // of the capacity estimate
 	gccRecentRTTWindow                = 100 * time.Millisecond
-	gccMaxMultiplicativeInc           = 0.3 // per second
+	gccMaxMultiplicativeInc           = 0.5                  // per second
+	gccStandingQueueShare             = 0.5                  // of the capacity before a standing queue: floor for delay-based cuts
+	gccFastProbeMargin                = 1.05                 // acked rate above the capacity before a probe that confirms more capacity
+	gccFastProbeInc                   = 2.0                  // per second, once a probe confirmed more capacity
+	gccForeignQueueMin                = time.Second          // standing queue duration before a refill to the capacity from before
+	gccQueueDrainMin                  = 5 * time.Millisecond // queueing delay decrease per RTT that counts as draining
 )
 
 type rateControlState uint8
@@ -135,9 +139,20 @@ type gccSender struct {
 	recentRTTs []rttSample
 	rampStart  monotime.Time // start of the multiplicative ramp: last decrease or capacity estimate reset
 	bandSince  monotime.Time // when the rate entered the capacity band, zero if outside
-	// Capacity estimate dropped for the current probe, negative if not probing.
-	probeCapacity, probeCapacityVar float64
-	probeInterval                   time.Duration
+	// Capacity estimate (kbit/s) measured without a standing queue, -1 if unknown.
+	refCapacity float64
+	// Reference capacity at the start of the current standing queue, -1 outside one.
+	queueRefCapacity float64
+	queueFloorHit    bool          // the share floor limited a cut during the current standing queue
+	queueSince       monotime.Time // start of the current standing queue
+	// The queueing delay decreased over the last RTT, sampled once per RTT.
+	queueDraining bool
+	drainRefDelay time.Duration
+	drainRefTime  monotime.Time
+	// Capacity to refill to after a standing queue disappeared, -1 if none.
+	recoverCapacity float64
+	// Capacity estimate (kbit/s) before the current probe, -1 if not probing.
+	probeBase float64
 
 	largestSent protocol.PacketNumber
 	// Losses of packets sent before the last decrease don't trigger another one.
@@ -161,8 +176,10 @@ func NewGCCSender(rttStats *utils.RTTStats, initialMaxDatagramSize protocol.Byte
 		state:                 rcIncrease,
 		delayRate:             gccInitialRate,
 		capacityAvg:           -1,
-		probeCapacity:         -1,
-		probeInterval:         gccBandProbe,
+		refCapacity:           -1,
+		queueRefCapacity:      -1,
+		recoverCapacity:       -1,
+		probeBase:             -1,
 		largestSent:           protocol.InvalidPacketNumber,
 		largestSentAtDecrease: protocol.InvalidPacketNumber,
 		qlogger:               qlogger,
@@ -324,19 +341,44 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 	trigger := usage.String()
 	// Overuse seen by packets sent before the last decrease reflects the old rate.
 	canDecrease := c.lastDecrease.IsZero() || c.lastSampleSend.After(c.lastDecrease)
+	standing := c.standingQueue()
+	switch {
+	case standing && c.queueRefCapacity < 0:
+		c.queueRefCapacity = c.refCapacity
+		if c.queueRefCapacity < 0 {
+			c.queueRefCapacity = float64(acked) / 1000
+		}
+		c.queueFloorHit = false
+		c.queueSince = now
+	case !standing && c.queueRefCapacity >= 0:
+		// A queue that persisted through the cuts was caused by other flows:
+		// the capacity estimate is stale, refill to the capacity from before.
+		if c.queueFloorHit && now.Sub(c.queueSince) >= gccForeignQueueMin && (c.capacityAvg < 0 || c.capacityAvg < gccBeta*c.queueRefCapacity) {
+			c.recoverCapacity = c.queueRefCapacity
+			c.probeBase = float64(acked) / 1000
+			c.capacityAvg = -1
+		}
+		c.queueRefCapacity = -1
+	}
+	queueDelay, _ := c.queueDelay()
+	if srtt := c.rttStats.SmoothedRTT(); c.drainRefTime.IsZero() || now.Sub(c.drainRefTime) >= srtt {
+		c.queueDraining = !c.drainRefTime.IsZero() && queueDelay < c.drainRefDelay-gccQueueDrainMin
+		c.drainRefDelay, c.drainRefTime = queueDelay, now
+	}
 	switch {
 	case usage == usageOverusing:
 		if canDecrease {
 			c.state = rcDecrease
 		}
-	case c.standingQueue():
+	case standing:
 		trigger = "standing_queue"
 		if canDecrease && now.Sub(c.lastDecrease) >= c.rttStats.SmoothedRTT() {
 			c.state = rcDecrease
 		} else {
 			c.state = rcHold
 		}
-	case usage == usageUnderusing:
+	case usage == usageUnderusing && queueDelay >= gccEmptyQueue:
+		// wait for the queue to drain
 		c.state = rcHold
 	default:
 		if c.state == rcHold {
@@ -354,14 +396,10 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 	case rcIncrease:
 		// The capacity estimate is dropped once the acked rate clearly exceeds it.
 		if c.capacityAvg >= 0 && acked > 0 && float64(acked)/1000 > c.capacityAvg+3*c.capacityStd() {
+			c.probeBase = c.capacityAvg
 			c.capacityAvg = -1
 			// the link has more capacity than estimated: skip the ramp's slow start
 			c.rampStart = now.Add(-gccRampSkipOnReset)
-		}
-		if c.probeCapacity >= 0 && acked > 0 && float64(acked)/1000 > c.probeCapacity+3*c.probeCapacityStd() {
-			// the probe found more capacity
-			c.probeCapacity = -1
-			c.probeInterval = gccBandProbe
 		}
 		var streak time.Duration
 		if !c.rampStart.IsZero() {
@@ -373,9 +411,9 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 			if c.bandSince.IsZero() {
 				c.bandSince = now
 			}
-			if now.Sub(c.bandSince) > c.probeInterval && !c.standingQueue() {
+			if now.Sub(c.bandSince) > gccBandProbe && !c.standingQueue() {
 				// no congestion near the estimate for a while: probe for more capacity
-				c.probeCapacity, c.probeCapacityVar = c.capacityAvg, c.capacityVar
+				c.probeBase = c.capacityAvg
 				c.capacityAvg = -1
 				c.rampStart = now.Add(-gccRampSkipOnProbe)
 				c.bandSince = 0
@@ -389,12 +427,20 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 		case inBand:
 			c.delayRate += c.additiveIncrease(dt)
 		default:
-			newRate := bandwidth(float64(c.delayRate) * math.Pow(1+c.multiplicativeIncrease(streak), dt.Seconds()))
-			if c.capacityAvg >= 0 {
+			inc := c.multiplicativeIncrease(streak)
+			if c.probeBase >= 0 && float64(acked)/1000 > gccFastProbeMargin*c.probeBase {
+				// the link has clearly more capacity than before the probe
+				inc = gccFastProbeInc
+			}
+			newRate := bandwidth(float64(c.delayRate) * math.Pow(1+inc, dt.Seconds()))
+			if target := c.refillTarget(); target >= 0 {
 				// refill quickly up to the known capacity
-				bandLow := (c.capacityAvg - 3*c.capacityStd()) * 1000 / scale
+				bandLow := target * 1000 / scale
 				approach := float64(c.delayRate) + (bandLow-float64(c.delayRate))*min(dt.Seconds()/gccBandApproach.Seconds(), 1)
 				newRate = max(newRate, bandwidth(approach))
+				if c.capacityAvg < 0 && float64(newRate) >= 0.95*bandLow {
+					c.recoverCapacity = -1
+				}
 			}
 			c.delayRate = newRate
 		}
@@ -410,41 +456,52 @@ func (c *gccSender) updateDelayRate(now monotime.Time) {
 			base = bandwidth(float64(acked) / c.sendScale(now))
 		}
 		c.state = rcHold
+		c.recoverCapacity = -1
 		oldAvg, oldVar := c.capacityAvg, c.capacityVar
-		oldProbeCap, oldProbeInterval := c.probeCapacity, c.probeInterval
-		failedProbe := false
-		if c.probeCapacity >= 0 && acked > 0 {
-			if float64(acked)/1000 >= c.probeCapacity-3*c.probeCapacityStd() {
-				// the probe ended near the old estimate: restore it and probe less often
-				c.capacityAvg, c.capacityVar = c.probeCapacity, c.probeCapacityVar
-				c.probeInterval = min(2*c.probeInterval, gccMaxBandProbe)
-				failedProbe = true
-			}
-			c.probeCapacity = -1
-		}
 		if acked > 0 {
 			c.updateCapacity(float64(acked) / 1000)
 		}
 		newRate := bandwidth(gccBeta * float64(base))
-		if c.capacityAvg >= 0 && (trigger != "standing_queue" || failedProbe) {
+		if c.capacityAvg >= 0 && trigger != "standing_queue" {
 			// Don't cut below gccBeta * capacity: overuse while a queue drains would cascade otherwise.
 			// The estimate itself resets when the capacity drops.
 			newRate = max(newRate, bandwidth(gccBeta*c.capacityAvg*1000/c.sendScale(now)))
 		}
+		if standing && c.queueRefCapacity >= 0 && !c.queueDraining {
+			// A queue that doesn't drain despite the cuts is caused by other flows: keep a share of the capacity.
+			if floor := bandwidth(gccStandingQueueShare * c.queueRefCapacity * 1000 / c.sendScale(now)); newRate < floor {
+				newRate = floor
+				c.queueFloorHit = true
+			}
+		}
 		if newRate < c.delayRate {
 			c.delayRate = newRate
 			c.bandSince = 0
+			c.probeBase = -1
+			if !standing && c.capacityAvg >= 0 {
+				c.refCapacity = c.capacityAvg
+			}
 			c.onDecrease(now)
 			c.maybeQlogState(qlogStateDecrease, trigger)
 		} else {
 			c.capacityAvg, c.capacityVar = oldAvg, oldVar
-			c.probeCapacity, c.probeInterval = oldProbeCap, oldProbeInterval
 			c.maybeQlogState(qlogStateHold, trigger)
 		}
 	case rcHold:
 		c.maybeQlogState(qlogStateHold, trigger)
 	}
 	c.delayRate = min(max(c.delayRate, gccMinRate), gccMaxRate)
+}
+
+// refillTarget returns the capacity (kbit/s) to refill to quickly, -1 if none.
+func (c *gccSender) refillTarget() float64 {
+	if c.capacityAvg >= 0 {
+		return c.capacityAvg - 3*c.capacityStd()
+	}
+	if c.recoverCapacity >= 0 {
+		return gccBeta * c.recoverCapacity
+	}
+	return -1
 }
 
 // sendScale returns the ratio of the send rate to the target: gccRateBucketFactor
@@ -480,10 +537,6 @@ func (c *gccSender) updateCapacity(kbps float64) {
 	norm := max(c.capacityAvg, 1)
 	c.capacityVar = (1-gccCapacityAlpha)*c.capacityVar + gccCapacityAlpha*(c.capacityAvg-kbps)*(c.capacityAvg-kbps)/norm
 	c.capacityVar = min(max(c.capacityVar, 0.4), 2.5)
-}
-
-func (c *gccSender) probeCapacityStd() float64 {
-	return math.Sqrt(c.probeCapacityVar * c.probeCapacity)
 }
 
 func (c *gccSender) capacityStdOrZero() float64 {
@@ -545,9 +598,11 @@ func (c *gccSender) SetMaxDatagramSize(s protocol.ByteCount) {
 func (c *gccSender) PacingRate() uint64 { return uint64(c.targetRate() / bitsPerSecond) }
 
 func (c *gccSender) maybeQlogState(s qlog.CongestionState, trigger string) {
-	if c.qlogger == nil || s == c.lastState {
+	if s == c.lastState {
 		return
 	}
-	c.qlogger.RecordEvent(qlog.CongestionStateUpdated{State: s, Trigger: trigger})
+	if c.qlogger != nil {
+		c.qlogger.RecordEvent(qlog.CongestionStateUpdated{State: s, Trigger: trigger})
+	}
 	c.lastState = s
 }
