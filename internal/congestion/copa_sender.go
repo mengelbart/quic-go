@@ -29,7 +29,8 @@ const (
 	copaForeignRTTs       = 1
 	copaDeliveryAlpha     = 0.25
 	copaCapacityWindow    = 5 * time.Second
-	copaModeRTTs          = 5 // the queue nearly empties within this many RTTs in default mode
+	copaNoReentry         = 3 * time.Second // after leaving competitive mode, only a foreign queue re-enters it
+	copaModeRTTs          = 5               // the queue nearly empties within this many RTTs in default mode
 	copaMaxModeWindow     = time.Second
 	copaEmptyPackets      = 4 // in default mode, a queue of this many packets counts as nearly empty
 	copaRateAlpha         = 0.125
@@ -121,9 +122,10 @@ type copaSender struct {
 	probeMinRTT           time.Duration // of packets sent during the probe
 
 	ackedSinceCheck protocol.ByteCount
-	deliveryRate    float64     // EWMA of the acked rate per RTT, bytes/s
-	capacityMax     windowedMin // max of deliveryRate in default mode, bytes/s as a Duration
-	foreignCount    int         // consecutive RTTs with a queue larger than our window can explain
+	deliveryRate    float64       // EWMA of the acked rate per RTT, bytes/s
+	capacityMax     windowedMin   // max of deliveryRate in default mode, bytes/s as a Duration
+	foreignCount    int           // consecutive RTTs with a queue larger than our window can explain
+	exitTime        monotime.Time // when competitive mode was left last
 
 	velocity     float64
 	direction    copaDirection
@@ -390,7 +392,7 @@ func (c *copaSender) updateMode(now monotime.Time, dt time.Duration) {
 	}
 	nearlyEmpty := c.nearlyEmpty(now, window, floor)
 	switch {
-	case !nearlyEmpty && !c.competitive:
+	case !nearlyEmpty && !c.competitive && (c.exitTime.IsZero() || now.Sub(c.exitTime) >= copaNoReentry):
 		c.enterCompetitiveMode(now, "queue_not_empty")
 	case nearlyEmpty && c.competitive:
 		c.enterDefaultMode(now, "queue_empty")
@@ -428,6 +430,8 @@ func (c *copaSender) enterCompetitiveMode(now monotime.Time, trigger string) {
 	if capacity := c.capacityEstimate(); capacity > 0 {
 		queuePkts := (c.rttStanding() - c.rttMin()).Seconds() * capacity / float64(c.maxDatagramSize)
 		c.invDelta = min(max(queuePkts/2, copaDefaultInvDelta), copaMaxInvDeltaSS)
+		// start at half of the path's BDP including the queue
+		c.cwnd = max(c.cwnd, protocol.ByteCount(capacity*c.rttStanding().Seconds()/2))
 	}
 	c.modeSince = now
 	c.probeInterval = copaDrainInterval
@@ -485,12 +489,23 @@ func (c *copaSender) updateDrainProbe(sendTime, now monotime.Time, rtt time.Dura
 
 // enterDefaultMode resets delta and shrinks the window by the standing queue.
 func (c *copaSender) enterDefaultMode(now monotime.Time, trigger string) {
+	capacity := c.capacityEstimate()
 	c.competitive = false
 	c.invDelta = copaDefaultInvDelta
 	c.modeSince = now
 	c.foreignCount = 0
+	c.exitTime = now
+	if capacity > 0 {
+		// keep the estimate from before competitive mode for another window
+		c.capacityMax.Add(now, time.Duration(capacity))
+	}
 	if standing := c.rttStanding(); standing > 0 {
-		c.cwnd = max(protocol.ByteCount(float64(c.cwnd)*c.rttMin().Seconds()/standing.Seconds()), copaMinCwndPkts*c.maxDatagramSize)
+		cwnd := float64(c.cwnd) * c.rttMin().Seconds() / standing.Seconds()
+		if capacity > 0 {
+			// alone, the window doesn't need to exceed the current BDP
+			cwnd = min(cwnd, capacity*standing.Seconds())
+		}
+		c.cwnd = max(protocol.ByteCount(cwnd), copaMinCwndPkts*c.maxDatagramSize)
 	}
 	c.velocity = 1
 	c.sameDirCount = 0
