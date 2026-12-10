@@ -8,20 +8,23 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/mengelbart/cca/registry"
+
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/testutils/simnet"
 
 	"github.com/stretchr/testify/require"
 )
 
-// TestGCCBulkTransfer checks that a backlogged sender using gcc fills a 1.25 Mbit/s link
-// without building a large queue.
-func TestGCCBulkTransfer(t *testing.T) { testDelayBasedBulkTransfer(t, "gcc") }
+// TestCCABulkTransfer checks that a backlogged sender using each cca controller fills
+// a 1.25 Mbit/s link without building a large queue.
+func TestCCABulkTransfer(t *testing.T) {
+	for _, cc := range registry.Names() {
+		t.Run(cc, func(t *testing.T) { testCCABulkTransfer(t, cc) })
+	}
+}
 
-// TestCopaBulkTransfer is TestGCCBulkTransfer for copa.
-func TestCopaBulkTransfer(t *testing.T) { testDelayBasedBulkTransfer(t, "copa") }
-
-func testDelayBasedBulkTransfer(t *testing.T, cc string) {
+func testCCABulkTransfer(t *testing.T, cc string) {
 	synctest.Test(t, func(t *testing.T) {
 		n := &simnet.Simnet{Router: &simnet.PerfectRouter{}}
 		defer n.Close()

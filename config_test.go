@@ -131,7 +131,7 @@ func configWithNonZeroNonFunctionFields(t *testing.T) *Config {
 		case "EnableStreamResetPartialDelivery":
 			f.Set(reflect.ValueOf(true))
 		case "CongestionControl":
-			f.Set(reflect.ValueOf("gcc"))
+			f.Set(reflect.ValueOf("reno"))
 		default:
 			t.Fatalf("all fields must be accounted for, but saw unknown field %q", fn)
 		}

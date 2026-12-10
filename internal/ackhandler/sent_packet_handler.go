@@ -407,7 +407,7 @@ func (h *sentPacketHandler) qlogMetricsUpdated() {
 		h.lastMetrics.BytesInFlight = metricsUpdatedEvent.BytesInFlight
 		updated = true
 	}
-	if rate := h.congestion.PacingRate(); (h.congestionControl == congestion.GCC || h.congestionControl == congestion.Copa) && h.lastMetrics.PacingRate != rate {
+	if rate := h.congestion.PacingRate(); !congestion.IsReno(h.congestionControl) && h.lastMetrics.PacingRate != rate {
 		metricsUpdatedEvent.PacingRate = rate
 		h.lastMetrics.PacingRate = rate
 		updated = true

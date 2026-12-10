@@ -1102,3 +1102,27 @@ func TestDebugEvent(t *testing.T) {
 		require.JSONEq(t, `{"message": "bar"}`, ev)
 	})
 }
+
+func TestCongestionControllerEvent(t *testing.T) {
+	name, data := testEventEncoding(t, &CongestionControllerEvent{
+		EventName: "copa:updated",
+		Fields: []Field{
+			{Key: "rtt_min", Value: 25 * time.Millisecond},
+			{Key: "velocity", Value: 2.5},
+			{Key: "count", Value: int64(3)},
+			{Key: "direction", Value: "up"},
+			{Key: "competitive", Value: true},
+			{Key: "skipped", Value: 1},
+		},
+	})
+	require.Equal(t, "copa:updated", name)
+	var ev map[string]any
+	require.NoError(t, json.Unmarshal([]byte(data), &ev))
+	require.Equal(t, map[string]any{
+		"rtt_min":     float64(25),
+		"velocity":    2.5,
+		"count":       float64(3),
+		"direction":   "up",
+		"competitive": true,
+	}, ev)
+}

@@ -4,8 +4,7 @@ import (
 	"time"
 
 	"github.com/mengelbart/cca"
-	"github.com/mengelbart/cca/copa"
-	"github.com/mengelbart/cca/gcc"
+	"github.com/mengelbart/cca/registry"
 
 	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
@@ -21,21 +20,23 @@ type ccaSender struct {
 
 var _ SendAlgorithm = &ccaSender{}
 
+// newCCASender returns false if name is not registered in cca.
 func newCCASender(
-	newController func(cca.Config) cca.Controller,
+	name string,
 	rttStats *utils.RTTStats,
 	initialMaxDatagramSize protocol.ByteCount,
 	qlogger qlogwriter.Recorder,
-) *ccaSender {
+) (*ccaSender, bool) {
 	cfg := cca.Config{RTT: rttStats, MaxDatagramSize: int(initialMaxDatagramSize)}
 	if qlogger != nil {
 		cfg.Tracer = qlogTracer{qlogger}
 	}
-	return &ccaSender{cc: newController(cfg)}
+	cc, ok := registry.New(name, cfg)
+	if !ok {
+		return nil, false
+	}
+	return &ccaSender{cc: cc}, true
 }
-
-func newCopa(cfg cca.Config) cca.Controller { return copa.New(cfg) }
-func newGCC(cfg cca.Config) cca.Controller  { return gcc.New(cfg) }
 
 func (s *ccaSender) TimeUntilSend() monotime.Time {
 	t, ok := s.cc.TimeUntilSend()
@@ -99,21 +100,12 @@ func (t qlogTracer) Event(e cca.Event) {
 	switch e := e.(type) {
 	case cca.StateUpdated:
 		t.r.RecordEvent(qlog.CongestionStateUpdated{State: qlog.CongestionState(e.New), Trigger: e.Trigger})
-	case cca.CopaUpdated:
-		t.r.RecordEvent(qlog.CopaUpdated{
-			RTTStanding: e.RTTStanding,
-			RTTMin:      e.RTTMin,
-			Velocity:    e.Velocity,
-			Direction:   e.Direction,
-			InvDelta:    e.InvDelta,
-		})
-	case cca.GCCDelayDetectorUpdated:
-		t.r.RecordEvent(qlog.GCCDelayDetectorUpdated{
-			ModifiedTrend: e.ModifiedTrend,
-			Threshold:     e.Threshold,
-			Usage:         e.Usage,
-			CapacityKbps:  e.CapacityKbps,
-			CapacityStd:   e.CapacityStd,
-		})
+	case cca.FieldsEvent:
+		fields := e.Fields()
+		ev := qlog.CongestionControllerEvent{EventName: e.Name(), Fields: make([]qlog.Field, len(fields))}
+		for i, f := range fields {
+			ev.Fields[i] = qlog.Field{Key: f.Key, Value: f.Value}
+		}
+		t.r.RecordEvent(ev)
 	}
 }

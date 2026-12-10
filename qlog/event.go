@@ -1087,64 +1087,46 @@ func (e DebugEvent) Encode(enc *jsontext.Encoder, _ time.Time) error {
 	return h.err
 }
 
-// GCCDelayDetectorUpdated logs the state of the GCC overuse detector after a packet group was processed.
-type GCCDelayDetectorUpdated struct {
-	ModifiedTrend float64 // ms
-	Threshold     float64 // ms
-	Usage         string
-	CapacityKbps  float64 // link capacity estimate, negative if unknown
-	CapacityStd   float64 // kbit/s
+// Field is a key/value pair of a CongestionControllerEvent.
+// Value is a float64, int64, string, bool or time.Duration.
+type Field struct {
+	Key   string
+	Value any
 }
 
-var _ qlogwriter.Event = GCCDelayDetectorUpdated{}
+// CongestionControllerEvent logs controller-specific state.
+type CongestionControllerEvent struct {
+	EventName string
+	Fields    []Field
+}
 
-func (e GCCDelayDetectorUpdated) Name() string { return "gcc:delay_detector_updated" }
+var _ qlogwriter.Event = CongestionControllerEvent{}
 
-func (e GCCDelayDetectorUpdated) Encode(enc *jsontext.Encoder, _ time.Time) error {
+func (e CongestionControllerEvent) Name() string { return e.EventName }
+
+// Encode writes durations as float milliseconds and skips values of other types.
+func (e CongestionControllerEvent) Encode(enc *jsontext.Encoder, _ time.Time) error {
 	h := encoderHelper{enc: enc}
 	h.WriteToken(jsontext.BeginObject)
-	h.WriteToken(jsontext.String("modified_trend"))
-	h.WriteToken(jsontext.Float(e.ModifiedTrend))
-	h.WriteToken(jsontext.String("threshold"))
-	h.WriteToken(jsontext.Float(e.Threshold))
-	h.WriteToken(jsontext.String("usage"))
-	h.WriteToken(jsontext.String(e.Usage))
-	if e.CapacityKbps >= 0 {
-		h.WriteToken(jsontext.String("capacity_kbps"))
-		h.WriteToken(jsontext.Float(e.CapacityKbps))
-		h.WriteToken(jsontext.String("capacity_std_kbps"))
-		h.WriteToken(jsontext.Float(e.CapacityStd))
+	for _, f := range e.Fields {
+		var tok jsontext.Token
+		switch v := f.Value.(type) {
+		case time.Duration:
+			tok = jsontext.Float(milliseconds(v))
+		case float64:
+			tok = jsontext.Float(v)
+		case int64:
+			tok = jsontext.Int(v)
+		case string:
+			tok = jsontext.String(v)
+		case bool:
+			tok = jsontext.Bool(v)
+		default:
+			continue
+		}
+		h.WriteToken(jsontext.String(f.Key))
+		h.WriteToken(tok)
 	}
-	h.WriteToken(jsontext.EndObject)
-	return h.err
-}
-
-// CopaUpdated logs Copa's state once per RTT.
-type CopaUpdated struct {
-	RTTStanding time.Duration
-	RTTMin      time.Duration
-	Velocity    float64
-	Direction   string
-	InvDelta    float64
-}
-
-var _ qlogwriter.Event = CopaUpdated{}
-
-func (e CopaUpdated) Name() string { return "copa:updated" }
-
-func (e CopaUpdated) Encode(enc *jsontext.Encoder, _ time.Time) error {
-	h := encoderHelper{enc: enc}
-	h.WriteToken(jsontext.BeginObject)
-	h.WriteToken(jsontext.String("rtt_standing"))
-	h.WriteToken(jsontext.Float(milliseconds(e.RTTStanding)))
-	h.WriteToken(jsontext.String("rtt_min"))
-	h.WriteToken(jsontext.Float(milliseconds(e.RTTMin)))
-	h.WriteToken(jsontext.String("velocity"))
-	h.WriteToken(jsontext.Float(e.Velocity))
-	h.WriteToken(jsontext.String("direction"))
-	h.WriteToken(jsontext.String(e.Direction))
-	h.WriteToken(jsontext.String("inv_delta"))
-	h.WriteToken(jsontext.Float(e.InvDelta))
 	h.WriteToken(jsontext.EndObject)
 	return h.err
 }
