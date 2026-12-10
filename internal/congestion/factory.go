@@ -38,9 +38,9 @@ func QlogName(name string) string {
 func New(name string, rttStats *utils.RTTStats, initialMaxDatagramSize protocol.ByteCount, qlogger qlogwriter.Recorder) SendAlgorithm {
 	switch name {
 	case GCC:
-		return NewGCCSender(rttStats, initialMaxDatagramSize, qlogger)
+		return newCCASender(newGCC, rttStats, initialMaxDatagramSize, qlogger)
 	case Copa:
-		return NewCopaSender(rttStats, initialMaxDatagramSize, qlogger)
+		return newCCASender(newCopa, rttStats, initialMaxDatagramSize, qlogger)
 	}
 	return NewRenoSender(rttStats, initialMaxDatagramSize, qlogger)
 }

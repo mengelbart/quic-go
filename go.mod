@@ -3,6 +3,7 @@ module github.com/quic-go/quic-go
 go 1.26.0
 
 require (
+	github.com/mengelbart/cca v0.0.0-00010101000000-000000000000
 	github.com/quic-go/go-ossfuzz-seeds v0.1.0
 	github.com/quic-go/qpack v0.6.0
 	github.com/stretchr/testify v1.12.1
@@ -25,3 +26,5 @@ tool (
 	github.com/jordanlewis/gcassert/cmd/gcassert
 	go.uber.org/mock/mockgen
 )
+
+replace github.com/mengelbart/cca => /home/mathis/src/github.com/mengelbart/cca

@@ -19,14 +19,12 @@ const minPacingDelay = time.Millisecond
 type pacer struct {
 	budgetAtLastSent protocol.ByteCount
 	maxDatagramSize  protocol.ByteCount
-	maxBurstPackets  protocol.ByteCount
 	lastSentTime     monotime.Time
 }
 
 func newPacer(maxDatagramSize protocol.ByteCount) *pacer {
 	return &pacer{
 		maxDatagramSize: maxDatagramSize,
-		maxBurstPackets: maxBurstSizePackets,
 	}
 }
 
@@ -59,7 +57,7 @@ func (p *pacer) Budget(now monotime.Time, rate bandwidth) protocol.ByteCount {
 func (p *pacer) maxBurstSize(rate bandwidth) protocol.ByteCount {
 	return max(
 		p.timeScaledBandwidth(minPacingDelay+protocol.TimerGranularity, rate),
-		p.maxBurstPackets*p.maxDatagramSize,
+		maxBurstSizePackets*p.maxDatagramSize,
 	)
 }
 
@@ -73,7 +71,7 @@ func (p *pacer) timeScaledBandwidth(d time.Duration, rate bandwidth) protocol.By
 	}
 	const nsPerSecond = 1e9
 	ns := uint64(d)
-	maxBurst := p.maxBurstPackets * p.maxDatagramSize
+	maxBurst := maxBurstSizePackets * p.maxDatagramSize
 	var scaled protocol.ByteCount
 	if ns > math.MaxUint64/bw {
 		scaled = maxBurst
