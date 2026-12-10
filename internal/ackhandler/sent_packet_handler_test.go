@@ -1353,6 +1353,8 @@ func TestSentPacketHandlerCongestion(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	cong := mocks.NewMockSendAlgorithm(mockCtrl)
 	cong.EXPECT().GetCongestionWindow().AnyTimes()
+	cong.EXPECT().PacingRate().AnyTimes()
+	cong.EXPECT().OnRTTSample(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	rttStats := utils.NewRTTStats()
 	sph := NewSentPacketHandler(
 		0,
@@ -1563,6 +1565,8 @@ func TestSentPacketHandlerECN(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	cong := mocks.NewMockSendAlgorithm(mockCtrl)
 	cong.EXPECT().GetCongestionWindow().AnyTimes()
+	cong.EXPECT().PacingRate().AnyTimes()
+	cong.EXPECT().OnRTTSample(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	cong.EXPECT().OnPacketSent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	cong.EXPECT().OnPacketAcked(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	cong.EXPECT().MaybeExitSlowStart().AnyTimes()

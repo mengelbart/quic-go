@@ -618,6 +618,7 @@ type MetricsUpdated struct {
 	CongestionWindow int
 	BytesInFlight    int
 	PacketsInFlight  int
+	PacingRate       uint64 // bits per second, omitted if 0
 }
 
 func (e MetricsUpdated) Name() string { return "quic:recovery_metrics_updated" }
@@ -647,6 +648,10 @@ func (e MetricsUpdated) Encode(enc *jsontext.Encoder, _ time.Time) error {
 	h.WriteToken(jsontext.Uint(uint64(e.BytesInFlight)))
 	h.WriteToken(jsontext.String("packets_in_flight"))
 	h.WriteToken(jsontext.Uint(uint64(e.PacketsInFlight)))
+	if e.PacingRate != 0 {
+		h.WriteToken(jsontext.String("pacing_rate"))
+		h.WriteToken(jsontext.Uint(e.PacingRate))
+	}
 	h.WriteToken(jsontext.EndObject)
 	return h.err
 }

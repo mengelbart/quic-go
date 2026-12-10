@@ -1,6 +1,8 @@
 package congestion
 
 import (
+	"time"
+
 	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/utils"
@@ -301,6 +303,15 @@ func (c *renoSender) pacingRate() bandwidth {
 	}
 	// Allow for RTT variations when filling the congestion window.
 	return c.bandwidthEstimate() * 5 / 4
+}
+
+func (c *renoSender) OnRTTSample(monotime.Time, monotime.Time, time.Duration) {}
+
+func (c *renoSender) PacingRate() uint64 {
+	if c.rttStats.SmoothedRTT() == 0 {
+		return 0
+	}
+	return uint64(c.pacingRate() / bitsPerSecond)
 }
 
 func (c *renoSender) maybeQlogStateChange(new qlog.CongestionState, trigger string) {

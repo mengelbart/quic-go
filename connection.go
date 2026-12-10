@@ -802,6 +802,10 @@ type ConnectionStats struct {
 	// network path, in bytes. It limits bytes in flight and includes QUIC
 	// packet overhead, excluding UDP and IP headers.
 	CongestionWindow uint64
+	// PacingRate is the congestion controller's sending rate on the active
+	// network path in bits per second, or 0 if unknown. For rate-based
+	// controllers this is the target rate.
+	PacingRate uint64
 
 	// BytesSent is the number of bytes sent on the underlying connection,
 	// including retransmissions. Does not include UDP or any other outer
@@ -838,6 +842,7 @@ func (c *Conn) ConnectionStats() ConnectionStats {
 		MeanDeviation: c.rttStats.MeanDeviation(),
 
 		CongestionWindow: c.connStats.CongestionWindow.Load(),
+		PacingRate:       c.connStats.PacingRate.Load(),
 
 		BytesSent:       c.connStats.BytesSent.Load(),
 		PacketsSent:     c.connStats.PacketsSent.Load(),
