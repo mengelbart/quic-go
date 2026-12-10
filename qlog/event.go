@@ -1086,3 +1086,47 @@ func (e DebugEvent) Encode(enc *jsontext.Encoder, _ time.Time) error {
 	h.WriteToken(jsontext.EndObject)
 	return h.err
 }
+
+// Field is a key/value pair of a CongestionControllerEvent.
+// Value is a float64, int64, string, bool or time.Duration.
+type Field struct {
+	Key   string
+	Value any
+}
+
+// CongestionControllerEvent logs controller-specific state.
+type CongestionControllerEvent struct {
+	EventName string
+	Fields    []Field
+}
+
+var _ qlogwriter.Event = CongestionControllerEvent{}
+
+func (e CongestionControllerEvent) Name() string { return e.EventName }
+
+// Encode writes durations as float milliseconds and skips values of other types.
+func (e CongestionControllerEvent) Encode(enc *jsontext.Encoder, _ time.Time) error {
+	h := encoderHelper{enc: enc}
+	h.WriteToken(jsontext.BeginObject)
+	for _, f := range e.Fields {
+		var tok jsontext.Token
+		switch v := f.Value.(type) {
+		case time.Duration:
+			tok = jsontext.Float(milliseconds(v))
+		case float64:
+			tok = jsontext.Float(v)
+		case int64:
+			tok = jsontext.Int(v)
+		case string:
+			tok = jsontext.String(v)
+		case bool:
+			tok = jsontext.Bool(v)
+		default:
+			continue
+		}
+		h.WriteToken(jsontext.String(f.Key))
+		h.WriteToken(tok)
+	}
+	h.WriteToken(jsontext.EndObject)
+	return h.err
+}
