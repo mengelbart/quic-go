@@ -3,6 +3,7 @@ module github.com/quic-go/quic-go
 go 1.26.0
 
 require (
+	github.com/mengelbart/cca v0.0.0-20261210113614-37d0544fe926
 	github.com/quic-go/go-ossfuzz-seeds v0.1.0
 	github.com/quic-go/qpack v0.6.0
 	github.com/stretchr/testify v1.12.1

@@ -112,9 +112,10 @@ type sentPacketHandler struct {
 
 	bytesInFlight protocol.ByteCount
 
-	congestion congestion.SendAlgorithm
-	rttStats   *utils.RTTStats
-	connStats  *utils.ConnectionStats
+	congestion        congestion.SendAlgorithm
+	congestionControl string
+	rttStats          *utils.RTTStats
+	connStats         *utils.ConnectionStats
 
 	// The number of times a PTO has been sent without receiving an ack.
 	ptoCount uint32
@@ -149,10 +150,11 @@ func NewSentPacketHandler(
 	enableECN bool,
 	ignorePacketsBelow func(protocol.PacketNumber),
 	pers protocol.Perspective,
+	congestionControl string,
 	qlogger qlogwriter.Recorder,
 	logger utils.Logger,
 ) SentPacketHandler {
-	congestion := congestion.NewRenoSender(rttStats, initialMaxDatagramSize, qlogger)
+	congestion := congestion.New(congestionControl, rttStats, initialMaxDatagramSize, qlogger)
 
 	h := &sentPacketHandler{
 		peerCompletedAddressValidation: pers == protocol.PerspectiveServer,
@@ -172,6 +174,7 @@ func NewSentPacketHandler(
 		rttStats:           rttStats,
 		connStats:          connStats,
 		congestion:         congestion,
+		congestionControl:  congestionControl,
 		ignorePacketsBelow: ignorePacketsBelow,
 		perspective:        pers,
 		qlogger:            qlogger,
@@ -204,7 +207,7 @@ func (h *sentPacketHandler) qlogRecoveryParametersSet(initial bool) {
 	if initial {
 		ev.InitialCongestionWindow = h.congestion.GetCongestionWindow()
 		ev.InitialRTT = h.rttStats.SmoothedRTT()
-		ev.CongestionController = "newreno"
+		ev.CongestionController = congestion.QlogName(h.congestionControl)
 	}
 	h.qlogger.RecordEvent(ev)
 }
@@ -402,6 +405,11 @@ func (h *sentPacketHandler) qlogMetricsUpdated() {
 	if h.lastMetrics.BytesInFlight != int(h.bytesInFlight) {
 		metricsUpdatedEvent.BytesInFlight = int(h.bytesInFlight)
 		h.lastMetrics.BytesInFlight = metricsUpdatedEvent.BytesInFlight
+		updated = true
+	}
+	if rate := h.congestion.PacingRate(); !congestion.IsReno(h.congestionControl) && h.lastMetrics.PacingRate != rate {
+		metricsUpdatedEvent.PacingRate = rate
+		h.lastMetrics.PacingRate = rate
 		updated = true
 	}
 	packetsInFlight := h.hist.NumOutstanding()
@@ -1304,7 +1312,7 @@ func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSi
 	for pn := range h.hist.PathProbes() {
 		h.hist.RemovePathProbe(pn)
 	}
-	h.congestion = congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.qlogger)
+	h.congestion = congestion.New(h.congestionControl, h.rttStats, initialMaxDatagramSize, h.qlogger)
 	h.updateCongestionStats()
 	if h.ecnTracker != nil {
 		h.ecnTracker.MigratedPath(oldPathDrainTime)
